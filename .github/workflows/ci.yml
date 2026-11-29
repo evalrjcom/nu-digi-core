@@ -11,7 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Same runners as the apps: fltk-sys 1.5.22's bundled FLTK does not build with the
+        # newer MSVC on windows-latest (FL/math.h redefines the copysign intrinsic).
+        os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
