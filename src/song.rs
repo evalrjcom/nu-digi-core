@@ -62,7 +62,10 @@ impl Event {
 pub struct Track {
     pub clips: Vec<crate::wave::Clip>,
     pub bus: std::sync::Arc<crate::bus::Bus>,
-    events: Vec<(Tick, Event)>,
+    /// PERF: shared copy-on-write. Undo snapshots clone the song; unchanged tracks keep
+    /// pointing at the same list and an edit copies only the track it touches
+    /// (`Arc::make_mut`), so 32 undo steps no longer hold 32 copies of every track.
+    events: std::sync::Arc<Vec<(Tick, Event)>>,
     end: Tick,
     inherited: Option<(u8, [Option<u8>; 4])>,
     pub mute: bool,
@@ -213,6 +216,12 @@ fn setting_value(message: MidiMessage, cc: Option<u8>) -> Option<u8> {
     }
 }
 
+/// Unshares copy-on-write data before an edit (see `Track::events`). A free function
+/// borrows only the field, so the track's other fields stay usable in the same expression.
+fn cow<T: Clone>(shared: &mut std::sync::Arc<T>) -> &mut T {
+    std::sync::Arc::make_mut(shared)
+}
+
 impl Track {
     pub fn is_audio(&self) -> bool {
         !self.clips.is_empty()
@@ -236,10 +245,8 @@ impl Track {
     }
 
     pub fn rename(&mut self, name: &str) {
-        self.events
-            .retain(|(_, event)| !matches!(event, Event::Text(3, _)));
-        self.events
-            .insert(0, (0, Event::Text(3, name.as_bytes().to_vec())));
+        cow(&mut self.events).retain(|(_, event)| !matches!(event, Event::Text(3, _)));
+        cow(&mut self.events).insert(0, (0, Event::Text(3, name.as_bytes().to_vec())));
     }
 
     pub fn notes(&self) -> Vec<Note> {
@@ -289,7 +296,7 @@ impl Track {
             velocity,
             channel: self.channel,
         };
-        self.events.push((
+        cow(&mut self.events).push((
             start,
             Event::Midi(
                 self.channel,
@@ -299,7 +306,7 @@ impl Track {
                 },
             ),
         ));
-        self.events.push((
+        cow(&mut self.events).push((
             end,
             Event::Midi(
                 self.channel,
@@ -330,7 +337,7 @@ impl Track {
                     && !moved.contains_key(&off)
                     && (edited_events.contains(&off) || edited_events.contains(&note.on))
                 {
-                    self.events.swap(note.on, off);
+                    cow(&mut self.events).swap(note.on, off);
                     moved.insert(note.on, off);
                     moved.insert(off, note.on);
                 }
@@ -361,7 +368,7 @@ impl Track {
     pub fn paint_controller(&mut self, cc: u8, points: &[(Tick, u8)]) {
         let replaced: std::collections::HashSet<_> = points.iter().map(|p| p.0).collect();
         let channel = self.channel;
-        self.events.retain(|(tick, event)| {
+        cow(&mut self.events).retain(|(tick, event)| {
             !matches!(
                 event,
                 Event::Midi(ch, MidiMessage::Controller { controller, .. })
@@ -383,14 +390,14 @@ impl Track {
                 )
             })
             .collect();
-        painted.append(&mut self.events);
-        self.events = painted;
+        painted.append(cow(&mut self.events));
+        self.events = painted.into();
         // Keep events in tick order; other editors rely on it (stable, so ties keep order).
-        self.events.sort_by_key(|&(tick, _)| tick);
+        cow(&mut self.events).sort_by_key(|&(tick, _)| tick);
     }
 
     pub fn change_note(&mut self, note: Note) {
-        self.events[note.on] = (
+        cow(&mut self.events)[note.on] = (
             note.start,
             Event::Midi(
                 note.channel,
@@ -404,7 +411,7 @@ impl Track {
             Event::Midi(_, MidiMessage::NoteOff { vel, .. }) => vel,
             _ => 0.into(),
         };
-        self.events[note.off] = (
+        cow(&mut self.events)[note.off] = (
             note.end,
             Event::Midi(
                 note.channel,
@@ -420,7 +427,7 @@ impl Track {
         let events: std::collections::HashSet<_> =
             notes.iter().flat_map(|note| [note.on, note.off]).collect();
         let mut index = 0;
-        self.events.retain(|_| {
+        cow(&mut self.events).retain(|_| {
             let keep = !events.contains(&index);
             index += 1;
             keep
@@ -436,12 +443,12 @@ impl Track {
             if range.contains(&note.start) {
                 removed.push(note);
             } else if note.start < range.start && note.end > range.start {
-                self.events[note.off].0 = range.start;
+                cow(&mut self.events)[note.off].0 = range.start;
             }
         }
         // Indexes stay valid until the delete; the stable sort then restores tick order.
         self.delete_notes(&removed);
-        self.events.sort_by_key(|&(tick, _)| tick);
+        cow(&mut self.events).sort_by_key(|&(tick, _)| tick);
     }
 
     pub fn clear_end(&mut self) {
@@ -449,7 +456,7 @@ impl Track {
     }
 
     pub fn clear_midi(&mut self) {
-        self.events.retain(|(_, event)| {
+        cow(&mut self.events).retain(|(_, event)| {
             !matches!(
                 event,
                 Event::Midi(..) | Event::SysEx(..) | Event::Escape(..)
@@ -464,7 +471,7 @@ impl Track {
     }
 
     pub fn set_channel(&mut self, channel: u8) {
-        for (_, event) in &mut self.events {
+        for (_, event) in cow(&mut self.events).iter_mut() {
             if let Event::Midi(existing, _) = event {
                 if *existing == self.channel {
                     *existing = channel;
@@ -526,14 +533,14 @@ impl Track {
     /// Replaces a Voyetra track setting at tick 0 (`FF 7F 03 00 key value…`).
     /// Settings set later are written first, so call in reverse of the desired order.
     pub fn set_orc_setting(&mut self, key: u8, value: &[u8]) {
-        self.events.retain(|(tick, event)| {
+        cow(&mut self.events).retain(|(tick, event)| {
             !(*tick == 0
                 && matches!(event, Event::Text(0x7f, bytes) if bytes.starts_with(&[0x03, 0x00, key])))
         });
         let mut bytes = Vec::with_capacity(3 + value.len());
         bytes.extend_from_slice(&[0x03, 0x00, key]);
         bytes.extend_from_slice(value);
-        self.events.insert(0, (0, Event::Text(0x7f, bytes)));
+        cow(&mut self.events).insert(0, (0, Event::Text(0x7f, bytes)));
     }
 
     /// Digital Orchestrator marks its digital-audio lanes with setting 0x14 = 1.
@@ -586,7 +593,7 @@ impl Track {
         };
         // Edit the program that actually initializes the track and leave later changes intact.
         if let Some((_, index, _)) = self.setting_event(cc) {
-            self.events[index].1 = Event::Midi(self.channel, message);
+            cow(&mut self.events)[index].1 = Event::Midi(self.channel, message);
             return;
         }
         let (tick, index) = if cc == Some(0) {
@@ -597,8 +604,7 @@ impl Track {
         } else {
             self.first_note().unwrap_or((0, 0))
         };
-        self.events
-            .insert(index, (tick, Event::Midi(self.channel, message)));
+        cow(&mut self.events).insert(index, (tick, Event::Midi(self.channel, message)));
     }
 }
 
@@ -692,14 +698,12 @@ impl Song {
                 _ => continue,
             };
             track.end = clock(offset.saturating_add(micros));
-            track
-                .events
-                .push((track.end, Event::Midi(channel, message)));
+            cow(&mut track.events).push((track.end, Event::Midi(channel, message)));
         }
         track.end = (track.end + 1).max(clock(offset.saturating_add(duration)));
         // Finish held keys and pedals even when the input is unplugged mid-take.
         let mut used = [false; 16];
-        for (_, event) in &track.events {
+        for (_, event) in track.events.iter() {
             if let Event::Midi(channel, _) = event {
                 used[usize::from(*channel)] = true;
             }
@@ -711,7 +715,7 @@ impl Song {
         {
             for (key, count) in keys.iter().enumerate() {
                 for _ in 0..*count {
-                    track.events.push((
+                    cow(&mut track.events).push((
                         track.end,
                         Event::Midi(
                             channel as u8,
@@ -723,7 +727,7 @@ impl Song {
                     ));
                 }
             }
-            track.events.push((
+            cow(&mut track.events).push((
                 track.end,
                 Event::Midi(
                     channel as u8,
@@ -737,9 +741,9 @@ impl Song {
         if let Some(target) = target {
             let existing = &mut self.tracks[target];
             existing.end = existing.end.max(track.end);
-            existing.events.extend(
-                track
-                    .events
+            cow(&mut existing.events).extend(
+                // Unwraps without copying when this take holds the only reference.
+                std::sync::Arc::unwrap_or_clone(track.events)
                     .into_iter()
                     .filter(|(_, event)| matches!(event, Event::Midi(..))),
             );
@@ -752,7 +756,7 @@ impl Song {
     pub fn beat_micros_at(&self, position: Tick) -> u64 {
         self.tracks
             .iter()
-            .flat_map(|track| &track.events)
+            .flat_map(|track| track.events.iter())
             .filter_map(|(tick, event)| match event {
                 Event::Meta(MetaMessage::Tempo(value))
                     if *tick <= position && value.as_int() != 0 =>
@@ -768,7 +772,7 @@ impl Song {
     pub fn snap_audio(&self, tick: Tick, bar: bool) -> Tick {
         let mut meter = (0, 4, 2);
         let mut next = Tick::MAX;
-        for (position, event) in self.tracks.iter().flat_map(|track| &track.events) {
+        for (position, event) in self.tracks.iter().flat_map(|track| track.events.iter()) {
             if let Event::Meta(MetaMessage::TimeSignature(count, denominator, ..)) = event {
                 if *count == 0 {
                     continue;
@@ -832,7 +836,8 @@ impl Song {
                 a.mute == b.mute
                     && a.solo == b.solo
                     && a.channel == b.channel
-                    && a.events == b.events
+                    // PERF: shared (copy-on-write) lists are equal without a scan.
+                    && (std::sync::Arc::ptr_eq(&a.events, &b.events) || a.events == b.events)
             })
     }
 
@@ -840,7 +845,7 @@ impl Song {
         let mut keys: Vec<_> = self
             .tracks
             .iter()
-            .flat_map(|track| &track.events)
+            .flat_map(|track| track.events.iter())
             .filter_map(|(tick, event)| match event {
                 Event::Meta(MetaMessage::KeySignature(n, minor)) => Some((*tick, (*n, *minor))),
                 _ => None,
@@ -852,18 +857,17 @@ impl Song {
 
     pub fn set_key(&mut self, tick: Tick, key: (i8, bool)) {
         for track in &mut self.tracks {
-            track.events.retain(|(at, event)| {
+            cow(&mut track.events).retain(|(at, event)| {
                 *at != tick || !matches!(event, Event::Meta(MetaMessage::KeySignature(..)))
             });
         }
-        self.tracks[0]
-            .events
+        cow(&mut self.tracks[0].events)
             .push((tick, Event::Meta(MetaMessage::KeySignature(key.0, key.1))));
     }
 
     pub fn transpose(&mut self, semitones: i8) -> Result<()> {
         let pitch = |key: u7| i16::from(key.as_int()) + i16::from(semitones);
-        for (_, event) in self.tracks.iter().flat_map(|track| &track.events) {
+        for (_, event) in self.tracks.iter().flat_map(|track| track.events.iter()) {
             if let Event::Midi(
                 channel,
                 MidiMessage::NoteOn { key, .. }
@@ -879,7 +883,11 @@ impl Song {
                 }
             }
         }
-        for (_, event) in self.tracks.iter_mut().flat_map(|track| &mut track.events) {
+        for (_, event) in self
+            .tracks
+            .iter_mut()
+            .flat_map(|track| cow(&mut track.events).iter_mut())
+        {
             match event {
                 Event::Midi(
                     channel,
@@ -903,7 +911,7 @@ impl Song {
         let mut tempos: Vec<_> = self
             .tracks
             .iter()
-            .flat_map(|track| &track.events)
+            .flat_map(|track| track.events.iter())
             .filter_map(|(tick, event)| match event {
                 Event::Meta(MetaMessage::Tempo(value)) if value.as_int() != 0 => {
                     Some((*tick, value.as_int()))
@@ -938,8 +946,8 @@ impl Song {
             let mut conductor = Track::default();
             if let Some(first) = self.tracks.first_mut() {
                 // Timing meta moves to the conductor; notes, ports and names stay put.
-                let (timing, rest) =
-                    std::mem::take(&mut first.events)
+                let (timing, rest): (Vec<_>, Vec<_>) =
+                    std::sync::Arc::unwrap_or_clone(std::mem::take(&mut first.events))
                         .into_iter()
                         .partition(|(_, event)| {
                             matches!(
@@ -952,8 +960,8 @@ impl Song {
                                 )
                             )
                         });
-                first.events = rest;
-                conductor.events = timing;
+                first.events = rest.into();
+                conductor.events = timing.into();
                 conductor.end = conductor.events.last().map_or(0, |&(tick, _)| tick);
             }
             conductor.rename("Conductor");
@@ -982,7 +990,7 @@ impl Song {
         if self.tracks.is_empty() {
             self.add_track();
         }
-        removed.events.retain(|(_, event)| {
+        cow(&mut removed.events).retain(|(_, event)| {
             matches!(
                 event,
                 Event::Meta(
@@ -992,14 +1000,14 @@ impl Song {
                 )
             )
         });
-        self.tracks[0].events.extend(removed.events);
+        cow(&mut self.tracks[0].events).extend(removed.events.iter().cloned());
     }
 
     pub fn bpm(&self) -> f64 {
         let tempo = self
             .tracks
             .iter()
-            .flat_map(|track| &track.events)
+            .flat_map(|track| track.events.iter())
             .filter_map(|(tick, event)| match event {
                 Event::Meta(MetaMessage::Tempo(tempo)) if *tick == 0 && tempo.as_int() != 0 => {
                     Some(tempo.as_int())
@@ -1012,18 +1020,17 @@ impl Song {
     }
 
     pub fn set_meter(&mut self, beats: u8) {
-        self.tracks[0]
-            .events
+        cow(&mut self.tracks[0].events)
             .push((0, Event::Meta(MetaMessage::TimeSignature(beats, 2, 24, 8))));
     }
 
     pub fn set_tempo(&mut self, bpm: f64) {
         for track in &mut self.tracks {
-            track.events.retain(|(tick, event)| {
+            cow(&mut track.events).retain(|(tick, event)| {
                 *tick != 0 || !matches!(event, Event::Meta(MetaMessage::Tempo(_)))
             });
         }
-        self.tracks[0].events.insert(
+        cow(&mut self.tracks[0].events).insert(
             0,
             (
                 0,
@@ -1108,16 +1115,17 @@ impl Song {
         let mut tracks = self.tracks;
         for track in &mut tracks {
             let notes = track.notes();
-            for (tick, _) in &mut track.events {
+            for (tick, _) in cow(&mut track.events).iter_mut() {
                 *tick = scale(*tick)?;
             }
             track.end = scale(track.end)?;
             for note in notes {
                 let start = track.events[note.on].0;
-                track.events[note.off].0 = track.events[note.off].0.max(start.saturating_add(1));
+                cow(&mut track.events)[note.off].0 =
+                    track.events[note.off].0.max(start.saturating_add(1));
             }
             // Imported tracks use the destination project's tempo, meter and key.
-            track.events.retain(|(_, event)| {
+            cow(&mut track.events).retain(|(_, event)| {
                 !matches!(
                     event,
                     Event::Meta(
@@ -1193,7 +1201,7 @@ impl Song {
                         }
                         _ => {}
                     }
-                    track.events.push((track.end, Event::from_midi(event.kind)));
+                    cow(&mut track.events).push((track.end, Event::from_midi(event.kind)));
                 }
                 track.channel = note_channel.or(first_channel).unwrap_or(0);
                 track
@@ -1389,7 +1397,7 @@ impl Song {
             if audible {
                 end = end.max(track.end);
             }
-            for (tick, event) in &track.events {
+            for (tick, event) in track.events.iter() {
                 if matches!(event, Event::Meta(MetaMessage::Tempo(_)))
                     || (audible && matches!(event, Event::Midi(..)))
                 {
@@ -1539,6 +1547,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undo_snapshots_share_untouched_tracks_and_isolate_edits() {
+        let mut song = Song::demo();
+        song.add_track();
+        let snapshot = song.clone();
+        let before = snapshot.tracks[0].notes().len();
+        song.tracks[0].add_note(0, 10, 61, 90);
+        // The edit copied only track 0; the snapshot (undo state) is unchanged.
+        assert_eq!(snapshot.tracks[0].notes().len(), before);
+        assert_eq!(song.tracks[0].notes().len(), before + 1);
+        assert!(!std::sync::Arc::ptr_eq(
+            &song.tracks[0].events,
+            &snapshot.tracks[0].events
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &song.tracks[1].events,
+            &snapshot.tracks[1].events
+        ));
+    }
+
+    #[test]
     fn same_music_tracks_note_and_mix_edits_only() {
         let song = Song::demo();
         let mut copy = song.clone();
@@ -1558,8 +1586,7 @@ mod tests {
         source.ppq = 480;
         let mut lead = Track::default();
         lead.add_note(480, 960, 60, 90);
-        lead.events
-            .push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
+        cow(&mut lead.events).push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
         let mut bass = Track::default();
         bass.add_note(0, 1, 36, 95);
         source.tracks = vec![Track::default(), lead, bass];
@@ -1643,7 +1670,7 @@ mod tests {
         let quarter = u64::from(song.ppq);
         assert_eq!(song.snap_audio(quarter + 7, false), quarter);
         assert_eq!(song.snap_audio(3 * quarter, true), 4 * quarter);
-        song.tracks[0].events.push((
+        cow(&mut song.tracks[0].events).push((
             4 * quarter,
             Event::Meta(MetaMessage::TimeSignature(6, 3, 24, 8)),
         ));
@@ -1666,15 +1693,15 @@ mod tests {
                 song.add_track();
             }
             let track = &mut song.tracks[index];
-            track.events.clear();
+            cow(&mut track.events).clear();
             track.channel = channel;
-            track.events.push(metadata(patch));
+            cow(&mut track.events).push(metadata(patch));
             track.add_note(480, 480, 60, 100);
         }
         // An explicit startup program takes precedence over the ORC patch.
         song.tracks[2].set_setting(None, 56);
         // An in-song change remains later than the restored startup patch.
-        song.tracks[0].events.push((
+        cow(&mut song.tracks[0].events).push((
             960,
             Event::Midi(4, MidiMessage::ProgramChange { program: 74.into() }),
         ));
@@ -1797,19 +1824,19 @@ mod tests {
     #[test]
     fn imported_patch_follows_first_note_channel_and_setup_events() {
         let mut song = Song::new();
-        song.tracks[0].events.push((
+        cow(&mut song.tracks[0].events).push((
             24,
             Event::Midi(4, MidiMessage::ProgramChange { program: 40.into() }),
         ));
         song.add_track();
         let track = &mut song.tracks[1];
         track.channel = 4;
-        track.events.push((
+        cow(&mut track.events).push((
             0,
             Event::Midi(0, MidiMessage::ProgramChange { program: 1.into() }),
         ));
         track.add_note(48, 96, 60, 100);
-        track.events.push((
+        cow(&mut track.events).push((
             120,
             Event::Midi(4, MidiMessage::ProgramChange { program: 73.into() }),
         ));
@@ -1830,7 +1857,7 @@ mod tests {
         song.tracks[0].set_channel(3);
         song.tracks[0].add_note(0, 480, 60, 100);
         song.add_track();
-        song.tracks[1].events.push((
+        cow(&mut song.tracks[1].events).push((
             0,
             Event::Midi(3, MidiMessage::ProgramChange { program: 73.into() }),
         ));
@@ -1863,7 +1890,7 @@ mod tests {
     fn imported_delayed_program_before_first_note_is_editable() {
         let mut song = Song::new();
         let track = &mut song.tracks[0];
-        track.events.push((
+        cow(&mut track.events).push((
             40,
             Event::Midi(0, MidiMessage::ProgramChange { program: 56.into() }),
         ));
@@ -1975,17 +2002,14 @@ mod tests {
     fn extreme_time_saturates_instead_of_wrapping() {
         let mut song = Song::new();
         song.ppq = 32767;
-        song.tracks[0]
-            .events
-            .push((0, Event::Meta(MetaMessage::Tempo(1.into()))));
+        cow(&mut song.tracks[0].events).push((0, Event::Meta(MetaMessage::Tempo(1.into()))));
         assert_eq!(song.tempo_clock()(u64::MAX), Tick::MAX);
     }
 
     #[test]
     fn playhead_follows_tempo_and_loop_rewind() {
         let mut song = Song::new();
-        song.tracks[0]
-            .events
+        cow(&mut song.tracks[0].events)
             .push((480, Event::Meta(MetaMessage::Tempo(1_000_000.into()))));
         let clock = song.tempo_clock();
         assert_eq!(clock(500_000), 480);
@@ -1997,9 +2021,7 @@ mod tests {
     #[test]
     fn multitrack_midi_round_trip() {
         let mut song = Song::demo();
-        song.tracks[0]
-            .events
-            .push((12, Event::SysEx(vec![0x7d, 0xf7])));
+        cow(&mut song.tracks[0].events).push((12, Event::SysEx(vec![0x7d, 0xf7])));
         song.tracks[0].end = 3000;
         let bytes = song.encode().unwrap();
         let loaded = Song::decode(&bytes).unwrap();
@@ -2014,8 +2036,7 @@ mod tests {
     fn tempo_changes_and_muting() {
         let mut song = Song::demo();
         song.tracks[0].mute = true;
-        song.tracks[0]
-            .events
+        cow(&mut song.tracks[0].events)
             .push((480, Event::Meta(MetaMessage::Tempo(1_000_000.into()))));
         let timeline = song.timeline();
         assert!(timeline

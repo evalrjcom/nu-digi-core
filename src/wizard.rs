@@ -250,6 +250,126 @@ fn parse_chord(token: &str, tonic: u8) -> Result<Chord, String> {
         intervals,
     })
 }
+/// Chord quality used by "Suggest next chord".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quality {
+    Major,
+    Minor,
+    Diminished,
+    Dominant,
+}
+
+/// Functional-harmony continuations for the last chord of `text`, written in the
+/// same notation the user typed (Roman numerals or letter names). Rules:
+/// a dominant seventh off the V resolves down a fifth (secondary dominant);
+/// otherwise a major- or minor-key table by scale degree, tonic taken from the
+/// first chord. Unknown chords fall back to the primary triads.
+fn suggest_next(text: &str) -> Vec<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let Some(&last) = tokens.last() else {
+        // Empty sequence: start on the tonic.
+        return vec!["I".into(), "vi".into(), "IV".into()];
+    };
+    let roman = !last.starts_with(|c: char| matches!(c, 'A'..='G'));
+    // Roman numerals are key-relative, so parse them against C; letter names are
+    // absolute and take the first chord as the tonic.
+    let (Ok(first), Ok(chord)) = (parse_chord(tokens[0], 0), parse_chord(last, 0)) else {
+        return Vec::new(); // The sequence itself is invalid; the parser will report it.
+    };
+    let home = if roman { 0 } else { first.root };
+    let minor_key = first.root == home && first.intervals.get(1) == Some(&3);
+    let degree = (chord.root + 12 - home) % 12;
+    let dominant = chord.intervals == [0, 4, 7, 10];
+    use Quality::*;
+    let picks: Vec<(u8, Quality)> = if dominant && degree != 7 && degree != 0 {
+        // Secondary dominant (e.g. VI7 → ii): resolve down a fifth to the diatonic chord.
+        let target = (degree + 5) % 12;
+        let diatonic_minor = if minor_key {
+            matches!(target, 0 | 5 | 7)
+        } else {
+            matches!(target, 2 | 4 | 9)
+        };
+        vec![(target, if diatonic_minor { Minor } else { Major })]
+    } else if minor_key {
+        match degree {
+            0 => vec![(5, Minor), (8, Major), (7, Dominant)],
+            2 => vec![(7, Dominant), (0, Minor)],
+            3 => vec![(8, Major), (5, Minor), (10, Major)],
+            5 => vec![(7, Dominant), (0, Minor), (10, Major)],
+            7 => vec![(0, Minor), (8, Major)],
+            8 => vec![(5, Minor), (10, Major), (7, Dominant)],
+            10 => vec![(3, Major), (0, Minor), (8, Major)],
+            _ => vec![(0, Minor), (5, Minor), (7, Dominant)],
+        }
+    } else {
+        match degree {
+            0 => vec![(5, Major), (7, Major), (9, Minor)],
+            2 => vec![(7, Dominant), (11, Diminished), (0, Major)],
+            4 => vec![(9, Minor), (5, Major), (2, Minor)],
+            5 => vec![(7, Major), (0, Major), (2, Minor)],
+            7 => vec![(0, Major), (9, Minor), (5, Major)],
+            9 => vec![(2, Minor), (5, Major), (7, Major)],
+            11 => vec![(0, Major), (4, Minor)],
+            10 => vec![(0, Major), (5, Major)], // bVII → I (Mixolydian) or IV.
+            _ => vec![(0, Major), (5, Major), (7, Major)],
+        }
+    };
+    picks
+        .into_iter()
+        .map(|(degree, quality)| {
+            if roman {
+                roman_name(degree, quality)
+            } else {
+                letter_name((home + degree) % 12, quality)
+            }
+        })
+        .collect()
+}
+
+fn roman_name(degree: u8, quality: Quality) -> String {
+    let numeral = match degree {
+        0 => "I",
+        1 => "bII",
+        2 => "II",
+        3 => "bIII",
+        4 => "III",
+        5 => "IV",
+        6 => "#IV",
+        7 => "V",
+        8 => "bVI",
+        9 => "VI",
+        10 => "bVII",
+        _ => "VII",
+    };
+    match quality {
+        Quality::Major => numeral.to_string(),
+        // Lower-case only the numeral; keep the accidental's case ("bIII" → "biii").
+        Quality::Minor => {
+            numeral.replace(['I', 'V'], "").to_string()
+                + &numeral.trim_start_matches(['b', '#']).to_ascii_lowercase()
+        }
+        Quality::Diminished => {
+            numeral.replace(['I', 'V'], "")
+                + &numeral.trim_start_matches(['b', '#']).to_ascii_lowercase()
+                + "°"
+        }
+        Quality::Dominant => format!("{numeral}7"),
+    }
+}
+
+fn letter_name(root: u8, quality: Quality) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+    let suffix = match quality {
+        Quality::Major => "",
+        Quality::Minor => "m",
+        Quality::Diminished => "dim",
+        Quality::Dominant => "7",
+    };
+    format!("{}{suffix}", NAMES[usize::from(root % 12)])
+}
+
 fn accidental(text: &str) -> (i16, &str) {
     if let Some(rest) = text.strip_prefix(['b', '♭']) {
         (-1, rest)
@@ -383,8 +503,41 @@ pub(super) fn show() -> Option<Song> {
     }
     preset.set_value(0);
     flat_label(18, 58, 116, 26, "Chord sequence", 13, TEXT);
-    let mut progression = Input::new(144, 58, 388, 28, None);
+    let mut progression = Input::new(144, 58, 290, 28, None);
     progression.set_value(PRESETS[0].1);
+    // Chord-aware helper: rebuilds its menu from the sequence each time it opens.
+    let mut next = fltk::menu::MenuButton::new(440, 58, 92, 28, "Suggest");
+    next.set_tooltip("Suggest the next chord from the last one in the sequence");
+    {
+        let source = progression.clone();
+        next.handle(move |menu, event| {
+            if event == fltk::enums::Event::Push {
+                menu.clear();
+                let suggestions = suggest_next(&source.value());
+                if suggestions.is_empty() {
+                    menu.add_choice("(fix the sequence first)");
+                }
+                for name in suggestions {
+                    menu.add_choice(&name); // Names never contain menu metacharacters.
+                }
+            }
+            false // Let the MenuButton pop the menu up as usual.
+        });
+        let mut target = progression.clone();
+        next.set_callback(move |menu| {
+            let Some(choice) = menu.choice() else { return };
+            if choice.starts_with('(') {
+                return;
+            }
+            let text = target.value();
+            let joined = if text.trim().is_empty() {
+                choice
+            } else {
+                format!("{} {choice}", text.trim_end())
+            };
+            target.set_value(&joined);
+        });
+    }
     flat_label(
         144,
         88,
@@ -462,6 +615,31 @@ pub(super) fn show() -> Option<Song> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggestions_follow_functional_harmony_in_the_users_notation() {
+        assert_eq!(suggest_next("I V vi IV"), ["V", "I", "ii"]);
+        assert_eq!(suggest_next("iim7 V7"), ["I", "vi", "IV"]);
+        // Secondary dominant resolves down a fifth.
+        assert_eq!(suggest_next("I VI7"), ["ii"]);
+        // Minor key from the opening chord, with flat-degree spelling.
+        assert_eq!(suggest_next("i bVI"), ["iv", "bVII", "V7"]);
+        assert_eq!(suggest_next("i bVII"), ["bIII", "i", "bVI"]);
+        // Letter names keep letter names, relative to the first chord.
+        assert_eq!(suggest_next("G D Em"), ["Am", "C", "D"]);
+        assert_eq!(suggest_next("Am Dm"), ["E7", "Am", "G"]);
+        assert!(suggest_next("bad").is_empty());
+        // Every suggestion parses and generates.
+        for &(_, preset) in PRESETS {
+            for next in suggest_next(preset) {
+                let extended = format!("{preset} {next}");
+                assert!(
+                    generate(&extended, 0, &STYLES[0], 120, 1).is_ok(),
+                    "{extended}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn key_signature_uses_tonic_quality_after_the_opening_chord() {
         let jazz = &STYLES[4];
