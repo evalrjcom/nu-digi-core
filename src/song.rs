@@ -12,7 +12,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub type Tick = u64;
 const MAX_DELTA: Tick = 0x0fff_ffff;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Event {
     Midi(u8, MidiMessage),
     Meta(MetaMessage<'static>),
@@ -822,6 +822,20 @@ impl Song {
             .fold(midi_end, Tick::max)
     }
 
+    /// True when chord and key analysis of `other` would equal this song's: same
+    /// events, timing and track flags. PERF: lets the UI skip re-analysing on refreshes
+    /// that did not edit the music (selection, view and transport changes).
+    pub fn same_music(&self, other: &Song) -> bool {
+        self.ppq == other.ppq
+            && self.tracks.len() == other.tracks.len()
+            && self.tracks.iter().zip(&other.tracks).all(|(a, b)| {
+                a.mute == b.mute
+                    && a.solo == b.solo
+                    && a.channel == b.channel
+                    && a.events == b.events
+            })
+    }
+
     pub fn key_map(&self) -> Vec<(Tick, (i8, bool))> {
         let mut keys: Vec<_> = self
             .tracks
@@ -1346,6 +1360,8 @@ impl Song {
             .unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         std::io::Write::write_all(&mut file, &bytes)?;
+        // FIX: flush before the rename; otherwise a power loss can leave a zero-length file.
+        file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
     }
@@ -1521,6 +1537,20 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_music_tracks_note_and_mix_edits_only() {
+        let song = Song::demo();
+        let mut copy = song.clone();
+        assert!(song.same_music(&copy));
+        copy.tracks[0].bus.set_pan(10); // Mix settings do not change the harmony.
+        assert!(song.same_music(&copy));
+        copy.tracks[0].add_note(0, 10, 61, 90);
+        assert!(!song.same_music(&copy));
+        let mut muted = song.clone();
+        muted.tracks[0].mute = !muted.tracks[0].mute; // Mute changes the analysed set.
+        assert!(!song.same_music(&muted));
+    }
 
     #[test]
     fn midi_import_rescales_each_track_and_keeps_short_notes() -> Result<()> {

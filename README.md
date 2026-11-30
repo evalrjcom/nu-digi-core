@@ -1,4 +1,4 @@
-# nu-digi-core 0.1.0
+# nu-digi-core 0.1.1
 
 The shared engine and FLTK interface behind two apps:
 

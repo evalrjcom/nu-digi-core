@@ -2,7 +2,7 @@ use crate::song::Result;
 use std::{
     ffi::OsString,
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -99,8 +99,13 @@ pub fn render(plugin: &Path, input: Input<'_>, output: &Path) -> Result<()> {
         }
     };
     if !status.success() {
+        // FIX: read the *tail* of the log; the worker's summary line is printed last,
+        // after any traceback, and was cut off when only the first 8 KiB was read.
         let mut log = Vec::new();
-        File::open(errors)?.take(8192).read_to_end(&mut log)?;
+        let mut file = File::open(errors)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(8192)))?;
+        file.take(8192).read_to_end(&mut log)?;
         let log = String::from_utf8_lossy(&log);
         let message = log
             .lines()
@@ -120,8 +125,13 @@ pub fn render(plugin: &Path, input: Input<'_>, output: &Path) -> Result<()> {
         return Err("VST host returned an invalid stereo WAV.".into());
     }
     drop(reader);
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::copy(&mut File::open(wet)?, &mut file)?;
-    file.persist(output)?;
+    // PERF: the render already sits in a temp dir beside the destination, so move it
+    // into place (atomic replace on one filesystem) instead of copying it a second time.
+    // Write access: Windows FlushFileBuffers rejects read-only handles.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wet)?
+        .sync_all()?;
+    std::fs::rename(&wet, output)?;
     Ok(())
 }

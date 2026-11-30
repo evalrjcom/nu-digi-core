@@ -17,6 +17,8 @@ mod project;
 mod punch;
 mod recording;
 mod rhythm;
+#[cfg(test)]
+mod robustness_tests;
 mod settings;
 mod song;
 mod song_builder;
@@ -262,6 +264,8 @@ struct Model {
     tick_at_time: Box<dyn Fn(u64) -> Tick>,
     duration_micros: u64,
     high_key: u8,
+    /// Song snapshot that `chords` and `keys` were computed from.
+    analysed: Option<Song>,
     step: Tick,
 }
 
@@ -337,6 +341,7 @@ impl Model {
             chords: Vec::new(),
             keys: Vec::new(),
             high_key: 83,
+            analysed: None,
         }
     }
     fn checkpoint(&mut self) {
@@ -443,8 +448,20 @@ impl Model {
     }
     /// Recompute detected chords and key signatures used by the rulers and chord tools.
     fn cache_music(&mut self) {
+        // PERF: chord and key detection is O(notes) (about 11 ms for 64k notes in a
+        // release build); every click refreshes the UI, so only re-run it when the music
+        // changed. The exact comparison (not a revision counter) means no edit path can
+        // forget to invalidate the cache.
+        if self
+            .analysed
+            .as_ref()
+            .is_some_and(|song| song.same_music(&self.song))
+        {
+            return;
+        }
         self.chords = harmony::progression(&self.song);
         self.keys = self.song.key_map();
+        self.analysed = Some(self.song.clone());
     }
     fn fit_pitch(&mut self) {
         let notes = self.song.tracks[self.track].notes();
@@ -932,14 +949,15 @@ impl Ui {
             }
         }
         flat_label(665, 43, 34, 29, "BPM", 13, SUBTLE);
-        let mut bpm = Input::new(701, 43, 57, 30, None);
+        // FIX: 57 px could not show "120.000" (it scrolled to "20.000"); widen into free space.
+        let mut bpm = Input::new(701, 43, 69, 30, None);
         bpm.set_trigger(fltk::enums::CallbackTrigger::EnterKey);
         bpm.emit(tx, Action::Tempo);
         for (y, symbol, step, hint) in [
             (43, "@8>", 1, "Increase tempo by 1 BPM"),
             (58, "@2>", -1, "Decrease tempo by 1 BPM"),
         ] {
-            let mut arrow = fltk::button::RepeatButton::new(759, y, 20, 15, symbol);
+            let mut arrow = fltk::button::RepeatButton::new(771, y, 20, 15, symbol);
             arrow.set_label_size(9);
             arrow.set_tooltip(hint);
             arrow.emit(tx, Action::TempoStep(step));
@@ -1166,6 +1184,17 @@ impl Ui {
         audio_device.emit(tx, Action::OutputChanged);
         button(18, 279, 112, "Rescan devices", tx, Action::Refresh);
         devices.end();
+        if !edition::current().production {
+            // FIX: close the gap left by the hidden audio-input row (y 86..142) so the
+            // composer edition's dialog has no empty band.
+            const ROW: i32 = 56;
+            for mut widget in (0..devices.children()).filter_map(|i| devices.child(i)) {
+                if widget.y() >= 142 {
+                    widget.resize(widget.x(), widget.y() - ROW, widget.w(), widget.h());
+                }
+            }
+            devices.set_size(devices.w(), devices.h() - ROW);
+        }
         // Keep controls at native size; only the editor expands across a wide window.
         let anchored: Vec<_> = (0..win.children())
             .filter_map(|i| win.child(i))
@@ -1356,7 +1385,7 @@ impl Ui {
         }
         let track = &model.song.tracks[model.track];
         self.preset.select(self.preset_line(track));
-        self.bpm.set_value(&format!("{:.3}", model.song.bpm()));
+        self.bpm.set_value(&bpm_text(model.song.bpm()));
         self.beat.set_value(&(model.view_beat + 1).to_string());
         self.pitch.set_value(&model.high_key.to_string());
         model.step = division(model.song.ppq, self.snap.value());
@@ -2476,6 +2505,12 @@ fn mixer_message(track: usize, channel: u8, controller: Option<u8>, value: u8) -
         bytes,
         len,
     }
+}
+
+/// Tempo for display: up to three decimals without trailing zeros (120, 97.5, 133.333).
+fn bpm_text(bpm: f64) -> String {
+    let text = format!("{bpm:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn tick_time(clock: &dyn Fn(u64) -> Tick, tick: Tick, duration: u64) -> u64 {
@@ -3614,9 +3649,8 @@ fn apply(
         }
         Action::TempoStep(d) => {
             ui.bpm.set_value(
-                &(model.song.bpm() + f64::from(d))
-                    .clamp(4., 999.)
-                    .to_string(),
+                // FIX: `to_string` exposed float noise from the µs-per-beat tempo.
+                &bpm_text((model.song.bpm() + f64::from(d)).clamp(4., 999.)),
             );
             return apply(Action::Tempo, ui, model, background);
         }
@@ -4934,10 +4968,17 @@ pub fn run(edition: edition::Edition) {
                     match result {
                         Ok(wave) => {
                             model.checkpoint();
-                            let name = model.song.tracks[source].name();
-                            let solo = model.song.tracks[source].solo;
-                            model.song.tracks[source].mute = true;
-                            model.song.tracks[source].solo = false;
+                            // ROBUSTNESS: edits are blocked during a bounce, but never index
+                            // with a position captured minutes ago; keep the audio either way.
+                            let (name, solo) = match model.song.tracks.get_mut(source) {
+                                Some(track) => {
+                                    let original = (track.name(), track.solo);
+                                    track.mute = true;
+                                    track.solo = false;
+                                    original
+                                }
+                                None => ("Track".to_owned(), false),
+                            };
                             model.song.add_track();
                             let index = model.song.tracks.len() - 1;
                             let target = &mut model.song.tracks[index];

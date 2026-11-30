@@ -25,11 +25,17 @@ pub fn save_with_media(song: &Song, path: &Path) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let root = parent.canonicalize()?;
     let media = tempfile::Builder::new()
         .prefix("studio-media-")
-        .tempdir_in(parent.canonicalize()?)?;
+        .tempdir_in(&root)?;
     let mut references = HashMap::new();
     for clip in song.tracks.iter().flat_map(|track| &track.clips) {
+        // FIX: media already inside the project folder (e.g. from an earlier portable
+        // save) is portable as is; re-copying it grew the folder on every save.
+        if clip.wave.path.starts_with(&root) {
+            continue;
+        }
         let index = references.len();
         if let std::collections::hash_map::Entry::Vacant(entry) =
             references.entry(clip.wave.path.clone())
@@ -66,7 +72,8 @@ fn save_with_references(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let root = parent.canonicalize()?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    // PERF: buffer the many small header/clip/envelope writes into few syscalls.
+    let mut file = std::io::BufWriter::new(tempfile::NamedTempFile::new_in(parent)?);
     file.write_all(MAGIC)?;
     let midi = song.encode_project_midi()?;
     write_blob(&mut file, &midi)?;
@@ -77,7 +84,7 @@ fn save_with_references(
         file.write_all(&u32::try_from(track.clips.len())?.to_le_bytes())?;
         for clip in &track.clips {
             let path = references.get(&clip.wave.path).unwrap_or(&clip.wave.path);
-            let reference = path.strip_prefix(&root).unwrap_or(path);
+            let reference = portable_reference(path, &root)?;
             file.write_all(&clip.start.to_le_bytes())?;
             let edit = &clip.edit;
             for value in [
@@ -94,13 +101,7 @@ fn save_with_references(
                 file.write_all(&frame.to_le_bytes())?;
                 file.write_all(&gain.to_le_bytes())?;
             }
-            write_blob(
-                &mut file,
-                reference
-                    .to_str()
-                    .ok_or("Media path is not valid UTF-8.")?
-                    .as_bytes(),
-            )?;
+            write_blob(&mut file, reference.as_bytes())?;
         }
     }
     if let Some(group) = &song.accompaniment {
@@ -113,8 +114,36 @@ fn save_with_references(
     } else {
         file.write_all(&[0])?;
     }
+    let file = file.into_inner().map_err(|error| error.into_error())?;
+    // FIX: flush data before the atomic rename so a crash cannot leave an empty project.
+    file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+/// FIX: media inside the project folder is stored relative with `/` separators, so a
+/// portable project saved on Windows resolves on macOS/Linux (and vice versa).
+/// Media elsewhere keeps its absolute path (covered by the outside-folder prompt).
+fn portable_reference(path: &Path, root: &Path) -> Result<String> {
+    let invalid = || "Media path is not valid UTF-8.";
+    match path.strip_prefix(root) {
+        Ok(relative) => Ok(relative
+            .components()
+            .map(|part| part.as_os_str().to_str().ok_or_else(invalid))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join("/")),
+        Err(_) => Ok(path.to_str().ok_or_else(invalid)?.to_owned()),
+    }
+}
+
+/// Reads a stored media reference. Relative references written on Windows use `\`;
+/// map them to `/` elsewhere so older portable projects open across platforms.
+fn stored_reference(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) || text.starts_with('/') || !text.contains('\\') {
+        text.into()
+    } else {
+        text.replace('\\', "/").into()
+    }
 }
 
 pub fn open(path: &Path) -> Result<Song> {
@@ -191,7 +220,9 @@ pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&[PathBuf]) -> bool
             } else {
                 None
             };
-            let reference = root.join(std::str::from_utf8(read_blob(&mut input)?)?);
+            let reference = root.join(&*stored_reference(std::str::from_utf8(read_blob(
+                &mut input,
+            )?)?));
             let resolved = reference
                 .canonicalize()
                 .map_err(|_| format!("Missing audio file: {}", reference.display()))?;
@@ -298,6 +329,27 @@ fn read_blob<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_references_are_portable_between_platforms() {
+        let root = Path::new("/project");
+        assert_eq!(
+            portable_reference(&root.join("media").join("a.wav"), root).unwrap(),
+            "media/a.wav"
+        );
+        assert_eq!(
+            portable_reference(Path::new("/elsewhere/a.wav"), root).unwrap(),
+            "/elsewhere/a.wav"
+        );
+        // A reference written by an older Windows build.
+        let expected = if cfg!(windows) {
+            "media\\a.wav"
+        } else {
+            "media/a.wav"
+        };
+        assert_eq!(stored_reference("media\\a.wav"), expected);
+        assert_eq!(stored_reference("media/a.wav"), "media/a.wav");
+    }
 
     #[test]
     fn linked_accompaniment_round_trips_without_baking_midi() {
@@ -421,6 +473,17 @@ mod tests {
             .wave
             .path
             .starts_with(portable_dir.path().canonicalize().unwrap()));
+        // Saving the portable project with media again reuses the copies already in
+        // its folder instead of creating another studio-media-* folder.
+        save_with_media(&portable, &portable_path).unwrap();
+        let media_folders = std::fs::read_dir(portable_dir.path())
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(media_folders, 1);
+        // References are stored with `/`, whatever the platform.
+        let bytes = std::fs::read(&portable_path).unwrap();
+        assert!(bytes.windows(6).any(|window| window == b"/0-sou"));
         // A version 1 project has timing and source paths without clip edits.
         let legacy_path = dir.path().join("legacy.nds");
         let mut legacy = b"NDS\x01".to_vec();
