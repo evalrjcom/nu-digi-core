@@ -132,11 +132,25 @@ pub struct PlaybackEdit {
     pub reposition: Option<u64>,
 }
 
+/// Memory the audio callback has finished with, returned for deallocation off the RT thread.
+struct Retired {
+    _timeline: Timeline,
+    _messages: Vec<Packet>,
+}
+
+/// Retired buffers the callback can hand back without allocating; beyond this the
+/// callback frees in place (only if the UI thread stalls for many edits in a row).
+const RETIRE_SLOTS: usize = 16;
+
 pub struct Playback {
     pub notes: Option<std::sync::mpsc::Sender<Packet>>,
     edits: std::sync::mpsc::Sender<PlaybackEdit>,
     pub progress: Arc<Progress>,
     pub errors: std::sync::mpsc::Receiver<String>,
+    /// FIX: timelines replaced inside the real-time callback come back here so their
+    /// memory (packet lists, and possibly the last `Arc<Wave>` of a removed clip) is
+    /// freed on the UI thread instead of inside the audio callback.
+    retired: Option<std::sync::mpsc::Receiver<Retired>>,
     backend: Backend,
     audio_companion: Option<Box<Playback>>,
 }
@@ -460,7 +474,19 @@ impl Playback {
         matches!(self.backend, Backend::Software { .. })
     }
 
+    /// Frees memory the audio callback has retired. Called on every edit and error poll.
+    fn collect_retired(&self) {
+        if let Some(retired) = &self.retired {
+            while retired.try_recv().is_ok() {}
+        }
+        // The WAV companion of a MIDI-hardware playback has its own callback.
+        if let Some(audio) = &self.audio_companion {
+            audio.collect_retired();
+        }
+    }
+
     pub fn update(&self, update: PlaybackEdit) {
+        self.collect_retired();
         if let Some(audio) = &self.audio_companion {
             let _ = audio.edits.send(PlaybackEdit {
                 timeline: update.timeline.wave_only(),
@@ -472,6 +498,7 @@ impl Playback {
     }
 
     pub fn take_error(&self) -> Option<String> {
+        self.collect_retired();
         self.errors
             .try_recv()
             .ok()
@@ -512,13 +539,20 @@ impl Playback {
         }
         let progress = Arc::new(Progress::default());
         let channels = usize::from(config.channels());
+        // FIX: a device reporting zero channels would make `chunks_mut(0)` panic in the callback.
+        if channels == 0 {
+            return Err("The audio device reports no output channels.".into());
+        }
         let (error_tx, errors) = std::sync::mpsc::channel();
+        // Bounded (array-backed) channel: `try_send` never allocates on the audio thread.
+        let (retire_tx, retired) = std::sync::mpsc::sync_channel::<Retired>(RETIRE_SLOTS);
         let (edits, updates) = std::sync::mpsc::channel::<PlaybackEdit>();
         let (notes, note_rx) = std::sync::mpsc::channel();
         let stream_config = config.config();
         macro_rules! make_stream {
             ($sample:ty) => {{
                 let state = Arc::clone(&progress);
+                let retire_tx = retire_tx.clone();
                 device.build_output_stream(
                     &stream_config,
                     move |out: &mut [$sample], _| {
@@ -531,7 +565,7 @@ impl Playback {
                             Renderer::dispatch(&mut renderer.stems, packet);
                         }
                         let mut applied_seeks = 0_u64;
-                        for update in updates.try_iter() {
+                        for mut update in updates.try_iter() {
                             if let Some(micros) = update.reposition {
                                 applied_seeks += 1;
                                 for stem in &mut renderer.stems {
@@ -540,10 +574,15 @@ impl Playback {
                                 renderer.frame = frames(micros, renderer.rate);
                                 renderer.released = false;
                             }
-                            for packet in update.messages {
+                            for packet in update.messages.drain(..) {
                                 Renderer::dispatch(&mut renderer.stems, packet);
                             }
-                            renderer.timeline = update.timeline;
+                            let old = std::mem::replace(&mut renderer.timeline, update.timeline);
+                            // If every slot is full the value comes back and drops here.
+                            let _ = retire_tx.try_send(Retired {
+                                _timeline: old,
+                                _messages: update.messages,
+                            });
                             renderer.index = renderer.timeline.packets.partition_point(|p| {
                                 frames(p.micros, renderer.rate) < renderer.frame
                             });
@@ -618,6 +657,7 @@ impl Playback {
             edits,
             progress,
             errors,
+            retired: Some(retired),
             backend: Backend::Software { _stream: stream },
             audio_companion: None,
         })
@@ -796,6 +836,7 @@ impl Playback {
             edits,
             progress,
             errors,
+            retired: None,
             audio_companion,
             backend: Backend::Hardware {
                 stop,
@@ -953,6 +994,8 @@ fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<(
         }
     }
     output.finalize()?;
+    // FIX: flush file data before the rename so a crash cannot leave an empty WAV.
+    temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
 }
