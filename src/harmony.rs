@@ -99,6 +99,14 @@ impl Chord {
             .map_or(&[0], |(keys, _)| *keys)
     }
 
+    /// Pitch classes (0–11) of the chord, root first; feeds the chord-aware arpeggiator.
+    pub(crate) fn pitch_classes(self) -> Vec<u8> {
+        self.intervals()
+            .iter()
+            .map(|&i| (self.0 + i) % 12)
+            .collect()
+    }
+
     pub(crate) fn contains(self, key: u8) -> bool {
         self.intervals().contains(&((key % 12 + 12 - self.0) % 12))
     }

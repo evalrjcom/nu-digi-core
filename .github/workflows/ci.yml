@@ -31,3 +31,44 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # Keeps both apps building against this core: each app is checked out and built with
+  # its nu-digi-core dependency patched to this commit. Apps that do not depend on the
+  # core yet are skipped with a notice.
+  apps:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [nu-digi-orch, nu-digi-studio]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: evalrjcom/${{ matrix.app }}
+          path: app
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxft-dev \
+            libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libgl1-mesa-dev \
+            libglu1-mesa-dev cmake
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Build ${{ matrix.app }} against this core
+        working-directory: app
+        run: |
+          if ! grep -q '^nu-digi-core' Cargo.toml; then
+            echo "::notice::${{ matrix.app }} main does not use nu-digi-core yet; skipped."
+            exit 0
+          fi
+          patch='patch."https://github.com/evalrjcom/nu-digi-core".nu-digi-core.path="${{ github.workspace }}/core"'
+          cargo build --config "$patch"
+          cargo clippy --all-targets --config "$patch" -- -D warnings
+          ./target/debug/${{ matrix.app }} --help

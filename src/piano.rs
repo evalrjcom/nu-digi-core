@@ -12,11 +12,14 @@ pub enum Tool {
     Inversion,
     ArpUp,
     ArpDown,
+    /// Chord-aware strum: one guitar-style stroke per grid step across the drag,
+    /// alternating down/up strokes, stopping at the next chord change.
+    Strum,
     Motif,
 }
 
 impl Tool {
-    pub const OPTIONS: [Self; 9] = [
+    pub const OPTIONS: [Self; 10] = [
         Self::Pencil,
         Self::Select,
         Self::Velocity,
@@ -25,6 +28,7 @@ impl Tool {
         Self::Inversion,
         Self::ArpUp,
         Self::ArpDown,
+        Self::Strum,
         Self::Motif,
     ];
 }
@@ -202,7 +206,13 @@ impl Gesture {
     fn new(frame: &Frame, model: &Model, origin: GridPoint) -> Self {
         let chord_tool = matches!(
             model.roll_tool,
-            Tool::Tone | Tool::Chord | Tool::Inversion | Tool::ArpUp | Tool::ArpDown | Tool::Motif
+            Tool::Tone
+                | Tool::Chord
+                | Tool::Inversion
+                | Tool::ArpUp
+                | Tool::ArpDown
+                | Tool::Strum
+                | Tool::Motif
         );
         let target = (!chord_tool).then(|| model.hit(origin)).flatten();
         let mode = match target {
@@ -639,6 +649,10 @@ pub fn gesture(
             model.pattern_preview.clear();
             model.pattern_preview = if tool == Tool::Motif {
                 motif_notes(model, origin.tick, end.tick)?
+            } else if tool == Tool::Strum {
+                // Strums fill the dragged span (at least one note length).
+                let span = end.tick.saturating_sub(origin.tick).max(length);
+                chord_notes(model, tool, origin, span, velocity)?
             } else {
                 chord_notes(model, tool, origin, length, velocity)?
             };
@@ -725,6 +739,44 @@ fn chord_notes(
                     velocity,
                     channel,
                 ));
+            }
+        }
+        Tool::Strum => {
+            // One stroke per grid step; voices land a 1/32 beat apart (kept inside the
+            // step), downstrokes low→high, upstrokes high→low and slightly softer.
+            let ppq = u64::from(model.song.ppq);
+            let stroke = model.step.max(1);
+            let voices = keys.len().max(1) as Tick;
+            let spread = (ppq / 32)
+                .max(1)
+                .min(stroke / voices.saturating_add(1))
+                .max(1);
+            let mut at = start;
+            let mut down = true;
+            // Guard against a pathological drag producing an unbounded preview.
+            while at < finish && notes.len() < 4096 {
+                let end = at.saturating_add(stroke).min(finish);
+                let order: Vec<u8> = if down {
+                    keys.clone()
+                } else {
+                    keys.iter().rev().copied().collect()
+                };
+                let accent = if down {
+                    velocity
+                } else {
+                    velocity.saturating_mul(7) / 8
+                };
+                for (i, key) in order.into_iter().enumerate() {
+                    let onset = at.saturating_add(spread.saturating_mul(i as Tick));
+                    if onset >= end {
+                        break; // Short final stroke: drop voices that would not sound.
+                    }
+                    // Taper: each later voice 6 % softer, never below 1.
+                    let taper = u16::from(accent) * (100 - 6 * i.min(10) as u16) / 100;
+                    notes.push(new_note(onset, end, key, taper.max(1) as u8, channel));
+                }
+                at = end;
+                down = !down;
             }
         }
         _ => unreachable!("only chord tools generate harmony"),
@@ -969,6 +1021,44 @@ mod tests {
             .map(|p| p.bytes[0])
             .collect();
         assert_eq!(at_boundary, [0x80, 0x90]);
+    }
+
+    #[test]
+    fn strum_alternates_strokes_tapers_and_stops_at_the_chord_change() {
+        let mut model = Model::new();
+        let track = &mut model.song.tracks[0];
+        for key in [60, 64, 67] {
+            track.add_note(0, 480, key, 96); // C major for one beat...
+        }
+        for key in [65, 69, 72] {
+            track.add_note(480, 960, key, 96); // ...then F major.
+        }
+        model.cache_music();
+        model.song.add_track();
+        model.track = 1;
+        let step = model.step;
+        // Drag far past the chord change: the strum must stop at it.
+        let notes = chord_notes(
+            &model,
+            Tool::Strum,
+            GridPoint { tick: 0, key: 60 },
+            2000,
+            100,
+        )
+        .unwrap();
+        assert!(notes.iter().all(|n| n.end <= 480 && n.start < n.end));
+        let strokes = 480_u64.div_ceil(step);
+        assert_eq!(notes.len() as u64, strokes * 3);
+        // First stroke goes down (rising pitch), second goes up (falling pitch).
+        let first: Vec<u8> = notes[..3].iter().map(|n| n.key).collect();
+        let second: Vec<u8> = notes[3..6].iter().map(|n| n.key).collect();
+        assert!(first.windows(2).all(|w| w[0] < w[1]), "{first:?}");
+        assert!(second.windows(2).all(|w| w[0] > w[1]), "{second:?}");
+        // Voices are staggered within the stroke and taper in velocity.
+        assert!(notes[0].start < notes[1].start && notes[1].start < notes[2].start);
+        assert!(notes[2].start < step);
+        assert!(notes[0].velocity > notes[2].velocity);
+        assert!(notes[3].velocity < notes[0].velocity); // Upstrokes are softer.
     }
 
     #[test]

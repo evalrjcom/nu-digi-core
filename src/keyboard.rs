@@ -85,8 +85,8 @@ impl State {
 
     /// Plays an on-screen bend or modulation move and captures it during a take.
     fn slider(&self, bytes: [u8; 3], time: std::time::Instant) {
-        let played = self.thru.play(bytes);
-        if let Some(capture) = &self.capture {
+        // Bends and modulation always pass the arpeggiator, which only takes notes.
+        if let (Some(played), Some(capture)) = (self.thru.play(bytes), &self.capture) {
             capture.send_at(time, played);
         }
     }
@@ -533,7 +533,7 @@ mod tests {
         state.slider([0xe8, 127, 127], time);
         state.slider([0xb8, 1, 96], time);
         // Hardware messages arrive already rechannelled by the thru.
-        state.captured(state.thru.play([0x98, 60, 90]), time);
+        state.captured(state.thru.play([0x98, 60, 90]).unwrap(), time);
         state.release_controller(true);
         assert_eq!(
             recording

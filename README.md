@@ -1,4 +1,4 @@
-# nu-digi-core 0.1.1
+# nu-digi-core 0.2.0
 
 The shared engine and FLTK interface behind two apps:
 
@@ -28,6 +28,12 @@ fn main() {
 
 Project files (`.nds` v3, `.mid`, `.orc`) are identical in both apps.
 
+## Chord-aware tools (both editions)
+
+- **Live arpeggiator** (*Playback → Live Arpeggiator*): Up, Down, Up-Down or **Chord Follow** for the hardware controller; rate in eighths, sixteenths, sixteenth triplets or thirty-seconds at the song tempo; 1–3 octaves. Chord Follow plays the detected chord at the playhead, voiced upward from the lowest held key. Generated notes are recorded during a take.
+- **Strum** (piano-roll tool): drag across a chord to lay one guitar-style stroke per grid step, alternating down/up, with staggered voices and a velocity taper; stops at the next chord change.
+- **Suggest next chord** (*File → New Song from Progression*): the **Suggest** button offers functional-harmony continuations of the last chord (secondary dominants resolve down a fifth; minor keys follow the opening chord) in the notation you typed, and appends your pick.
+
 ## Developing
 
 ```sh
@@ -41,7 +47,11 @@ cd nu-digi-orch
 cargo run --config 'patch."https://github.com/evalrjcom/nu-digi-core".nu-digi-core.path="../nu-digi-core"'
 ```
 
-Release: bump `version` here, tag `vX.Y.Z`, then bump the `tag` in each app's `Cargo.toml`.
+### Releases
+
+Bump `version` in `Cargo.toml` (and this title) and merge to `main`. When CI passes on `main`, the **Release** workflow tags `vX.Y.Z` and publishes a GitHub release with generated notes; it does nothing if the tag already exists, and can be run by hand from the Actions tab. Then pin each app with `tag = "vX.Y.Z"` in its `Cargo.toml`.
+
+CI also builds and lints **both apps against the core under test** (`apps` job), so a core change that breaks either app fails before it merges.
 
 The ignored SoundFont render test reads `NU_DIGI_SF2`:
 

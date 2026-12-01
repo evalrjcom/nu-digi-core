@@ -1,13 +1,48 @@
 use crate::{audio, song, song::Result};
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, PoisonError,
+        mpsc, Arc, Mutex, PoisonError, Weak,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Order in which the live arpeggiator plays the notes it is fed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArpMode {
+    #[default]
+    Off,
+    Up,
+    Down,
+    UpDown,
+    /// Chord-aware: plays the song's detected chord at the playhead, voiced upward
+    /// from the lowest held key (hold one key to choose the register).
+    ChordFollow,
+}
+
+/// Live arpeggiator settings; `step` is one note's duration at the song tempo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arp {
+    pub mode: ArpMode,
+    pub step: Duration,
+    /// Octaves the pattern spans (1–3).
+    pub octaves: u8,
+}
+
+impl Default for Arp {
+    fn default() -> Self {
+        Self {
+            mode: ArpMode::Off,
+            step: Duration::from_millis(125),
+            octaves: 1,
+        }
+    }
+}
+
+/// Shortest arpeggiator step, so a corrupt tempo cannot spin the timing thread.
+const MIN_ARP_STEP: Duration = Duration::from_millis(10);
 
 pub struct InputPort {
     pub port: MidiInputPort,
@@ -103,6 +138,22 @@ struct Live {
     notes: BTreeSet<u8>,
     controllers: BTreeSet<u8>,
     bent: bool,
+    arp: Arp,
+    /// Keys the player holds while the arpeggiator is on, with their velocities.
+    held: BTreeMap<u8, u8>,
+    /// Pitch classes of the chord at the playhead (`ArpMode::ChordFollow`).
+    chord: Vec<u8>,
+    /// Last arpeggiated pitch and the up-down direction; the next note is chosen
+    /// relative to them.
+    last: Option<u8>,
+    falling: bool,
+    sounding: Option<u8>,
+    /// Set when the first key starts a new phrase, so the thread restarts its clock.
+    restart: bool,
+    /// The timing thread, once started; woken early when a phrase starts.
+    clock: Option<std::thread::Thread>,
+    /// Where generated notes are queued for recording, beside controller messages.
+    capture: Option<Capture>,
 }
 
 impl Live {
@@ -126,7 +177,106 @@ impl Live {
                 target.send(*bytes);
             }
         }
+        self.held.clear();
+        self.sounding = None;
         sent
+    }
+
+    /// Sends and tracks a generated note message, and queues it for capture.
+    fn emit(&mut self, bytes: [u8; 3]) {
+        match bytes[0] & 0xf0 {
+            0x90 => self.notes.insert(bytes[1]),
+            _ => self.notes.remove(&bytes[1]),
+        };
+        if let Some(target) = &self.target {
+            target.send(bytes);
+        }
+        if let Some(capture) = &self.capture {
+            capture.send(bytes);
+        }
+    }
+
+    /// The notes one pass of the pattern visits, lowest first.
+    fn pattern(&self) -> Vec<u8> {
+        let base: Vec<u8> = if self.arp.mode == ArpMode::ChordFollow {
+            let Some(&root) = self.held.keys().next() else {
+                return Vec::new();
+            };
+            if self.chord.is_empty() {
+                vec![root] // No detected chord here: repeat the held key.
+            } else {
+                // Each chord tone at or above the held key, within one octave.
+                let mut tones: Vec<u8> = self
+                    .chord
+                    .iter()
+                    .map(|&class| root + (class + 12 - root % 12) % 12)
+                    .filter(|&key| key <= 127)
+                    .collect();
+                tones.sort_unstable();
+                tones.dedup();
+                tones
+            }
+        } else {
+            self.held.keys().copied().collect()
+        };
+        let mut keys = Vec::with_capacity(base.len() * usize::from(self.arp.octaves));
+        for octave in 0..self.arp.octaves.clamp(1, 3) {
+            keys.extend(
+                base.iter()
+                    .filter_map(|&key| key.checked_add(12 * octave).filter(|&k| k <= 127)),
+            );
+        }
+        keys
+    }
+
+    /// Advances one step: ends the sounding note and starts the next one.
+    /// FIX: moves relative to the last pitch, not an index, so adding or releasing
+    /// keys mid-phrase never repeats or skips a note (an index into a pattern whose
+    /// length changed replayed the first note when a second key joined).
+    fn step(&mut self) {
+        let keys = self.pattern();
+        if let Some(previous) = self.sounding.take() {
+            self.emit([0x80 | self.channel, previous, 0]);
+        }
+        let (Some(&low), Some(&high)) = (keys.first(), keys.last()) else {
+            self.last = None;
+            return;
+        };
+        let above = |key: u8| keys.iter().copied().find(|&k| k > key);
+        let below = |key: u8| keys.iter().rev().copied().find(|&k| k < key);
+        let key = match (self.arp.mode, self.last) {
+            (ArpMode::Down, None) => high,
+            (ArpMode::Down, Some(last)) => below(last).unwrap_or(high),
+            (ArpMode::UpDown, Some(last)) => {
+                let next = if self.falling {
+                    below(last)
+                } else {
+                    above(last)
+                };
+                next.unwrap_or_else(|| {
+                    // Turn around at either end without repeating the end note.
+                    self.falling = !self.falling;
+                    let turned = if self.falling {
+                        below(last)
+                    } else {
+                        above(last)
+                    };
+                    turned.unwrap_or(low)
+                })
+            }
+            (_, None) => low,
+            (_, Some(last)) => above(last).unwrap_or(low),
+        };
+        self.last = Some(key);
+        // Velocity of the held key the note derives from (Chord follow: the held key).
+        let velocity = self
+            .held
+            .get(&key)
+            .or_else(|| self.held.values().next_back())
+            .copied()
+            .unwrap_or(100);
+        self.emit([0x90 | self.channel, key, velocity]);
+        self.sounding = Some(key);
     }
 }
 
@@ -142,11 +292,43 @@ impl Thru {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Plays a controller message on the routed channel and returns it as played.
-    pub fn play(&self, mut bytes: [u8; 3]) -> [u8; 3] {
+    /// Plays a controller message on the routed channel and returns it as played,
+    /// or `None` when the arpeggiator consumed it (the generated notes are captured
+    /// instead, so a take records what was heard).
+    pub fn play(&self, mut bytes: [u8; 3]) -> Option<[u8; 3]> {
         let mut live = self.live();
         let kind = bytes[0] & 0xf0;
         bytes[0] = kind | live.channel;
+        if live.arp.mode != ArpMode::Off {
+            match (kind, bytes[2]) {
+                (0x90, velocity) if velocity != 0 => {
+                    let first = live.held.is_empty();
+                    live.held.insert(bytes[1], velocity);
+                    if first {
+                        // A new phrase starts on the key press, not on the next tick.
+                        live.last = None;
+                        live.falling = false;
+                        live.step();
+                        live.restart = true;
+                        if let Some(clock) = &live.clock {
+                            clock.unpark();
+                        }
+                    }
+                    return None;
+                }
+                (0x80 | 0x90, _) => {
+                    live.held.remove(&bytes[1]);
+                    if live.held.is_empty() {
+                        if let Some(key) = live.sounding.take() {
+                            let channel = live.channel;
+                            live.emit([0x80 | channel, key, 0]);
+                        }
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
         match (kind, bytes[1], bytes[2]) {
             (0x90, key, velocity) if velocity != 0 => {
                 live.notes.insert(key);
@@ -175,7 +357,50 @@ impl Thru {
         if let Some(target) = &live.target {
             target.send(bytes);
         }
-        bytes
+        Some(bytes)
+    }
+
+    /// Changes the arpeggiator. Turning it off or changing the mode releases the
+    /// held phrase; the timing thread starts on first use and exits when it is off.
+    pub fn set_arp(self: &Arc<Self>, arp: Arp) {
+        let arp = Arp {
+            step: arp.step.max(MIN_ARP_STEP),
+            octaves: arp.octaves.clamp(1, 3),
+            ..arp
+        };
+        let mut live = self.live();
+        if live.arp == arp {
+            return;
+        }
+        if live.arp.mode != arp.mode {
+            live.release();
+        }
+        live.arp = arp;
+        if arp.mode != ArpMode::Off && live.clock.is_none() {
+            let thru = Arc::downgrade(self);
+            match std::thread::Builder::new()
+                .name("live-arpeggiator".into())
+                .spawn(move || arpeggiate(thru))
+            {
+                Ok(handle) => live.clock = Some(handle.thread().clone()),
+                Err(error) => eprintln!("Could not start the arpeggiator: {error}"),
+            }
+        }
+    }
+
+    /// Updates the chord at the playhead for `ArpMode::ChordFollow` (pitch classes).
+    pub fn set_chord(&self, chord: &[u8]) {
+        // FIX: normalise before comparing, so out-of-range input is not rewritten every frame.
+        let chord: Vec<u8> = chord.iter().map(|class| class % 12).collect();
+        let mut live = self.live();
+        if live.chord != chord {
+            live.chord = chord;
+        }
+    }
+
+    /// Queues generated notes for recording beside the controller's own messages.
+    fn set_capture(&self, capture: Capture) {
+        self.live().capture = Some(capture);
     }
 
     /// Sends a message on the current route without tracking it (virtual keys and
@@ -201,6 +426,43 @@ impl Thru {
     }
 }
 
+/// Arpeggiator clock: steps on absolute deadlines (no drift), restarts its phase when
+/// a phrase begins, and exits when the arpeggiator is turned off or the thru is gone.
+fn arpeggiate(thru: Weak<Thru>) {
+    let mut next: Option<Instant> = None;
+    loop {
+        match next {
+            Some(at) => std::thread::park_timeout(at.saturating_duration_since(Instant::now())),
+            None => std::thread::park_timeout(Duration::from_millis(100)),
+        }
+        let Some(thru) = thru.upgrade() else {
+            return;
+        };
+        let mut live = thru.live();
+        if live.arp.mode == ArpMode::Off {
+            live.clock = None;
+            return;
+        }
+        let now = Instant::now();
+        if std::mem::take(&mut live.restart) {
+            next = Some(now + live.arp.step);
+            continue;
+        }
+        if live.held.is_empty() {
+            next = None; // Idle until a key press unparks the thread.
+            continue;
+        }
+        match next {
+            Some(at) if now < at => continue, // Woken early (spurious unpark).
+            _ => {}
+        }
+        live.step();
+        // Keep the grid; after a stall longer than a step, resync instead of bursting.
+        let step = live.arp.step;
+        next = Some(next.map_or(now + step, |at| (at + step).max(now)));
+    }
+}
+
 pub struct Recording {
     dropped: Arc<AtomicUsize>,
     started: Instant,
@@ -208,6 +470,7 @@ pub struct Recording {
     received: mpsc::Receiver<(u64, [u8; 3])>,
 }
 
+#[derive(Clone)]
 pub struct Capture {
     send: mpsc::SyncSender<(u64, [u8; 3])>,
     started: Instant,
@@ -256,13 +519,17 @@ impl Recording {
         let dropped = Arc::new(AtomicUsize::new(0));
         let lost = dropped.clone();
         let started = Instant::now();
+        thru.set_capture(Capture {
+            send: send.clone(),
+            started,
+            dropped: dropped.clone(),
+        });
         let connection = midi
             .connect(
                 port,
                 "Composer input",
                 move |_, bytes, _| {
-                    if let Some(message) = channel_message(bytes) {
-                        let message = thru.play(message);
+                    if let Some(message) = channel_message(bytes).and_then(|m| thru.play(m)) {
                         // Never block the MIDI input callback; report queue overruns when the take ends.
                         if let Err(mpsc::TrySendError::Full(_)) =
                             send.try_send((started.elapsed().as_micros() as u64, message))
@@ -317,6 +584,107 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thru whose generated notes land in a channel instead of an output.
+    fn arp_thru(mode: ArpMode, octaves: u8) -> (Arc<Thru>, mpsc::Receiver<(u64, [u8; 3])>) {
+        let thru = Arc::new(Thru::default());
+        let (send, received) = mpsc::sync_channel(1024);
+        thru.set_capture(Capture {
+            send,
+            started: Instant::now(),
+            dropped: Arc::default(),
+        });
+        let mut live = thru.live();
+        live.arp = Arp {
+            mode,
+            octaves,
+            ..Arp::default()
+        };
+        drop(live);
+        (thru, received)
+    }
+
+    fn started(received: &mpsc::Receiver<(u64, [u8; 3])>) -> Vec<u8> {
+        received
+            .try_iter()
+            .filter(|(_, bytes)| bytes[0] & 0xf0 == 0x90)
+            .map(|(_, bytes)| bytes[1])
+            .collect()
+    }
+
+    #[test]
+    fn arpeggiator_patterns_follow_held_keys() {
+        for (mode, octaves, expected) in [
+            // The first key pressed (67) sounds at once; steps continue from it.
+            (ArpMode::Up, 1, vec![60, 64, 67, 60, 64]),
+            (ArpMode::Down, 1, vec![64, 60, 67, 64, 60]),
+            (ArpMode::UpDown, 1, vec![64, 60, 64, 67, 64, 60]),
+            (ArpMode::Up, 2, vec![72, 76, 79, 60, 64, 67, 72]),
+        ] {
+            let (thru, received) = arp_thru(mode, octaves);
+            // Keys arrive out of order; the pattern is by pitch. Notes are consumed.
+            for key in [67, 60, 64] {
+                assert_eq!(thru.play([0x90, key, 100]), None);
+            }
+            // The first press sounded at once; the clock thread supplies the rest.
+            let mut live = thru.live();
+            for _ in 0..expected.len() {
+                live.step();
+            }
+            drop(live);
+            let played = started(&received);
+            assert_eq!(
+                played[0], 67,
+                "{mode:?}: the first press sounds immediately"
+            );
+            assert_eq!(played[1..], expected[..], "{mode:?} x{octaves}");
+        }
+    }
+
+    #[test]
+    fn chord_follow_voices_the_playhead_chord_from_the_held_key() {
+        let (thru, received) = arp_thru(ArpMode::ChordFollow, 1);
+        thru.set_chord(&[0, 4, 7]); // C major
+        assert_eq!(thru.play([0x90, 62, 90]), None);
+        let mut live = thru.live();
+        live.step();
+        live.step();
+        drop(live);
+        // From D4: the next E, G and C above, first one on the key press.
+        assert_eq!(started(&received), [64, 67, 72]);
+        // Releasing the key ends the sounding note.
+        assert_eq!(thru.play([0x80, 62, 0]), None);
+        assert!(thru.live().notes.is_empty());
+    }
+
+    #[test]
+    fn arpeggiator_clock_runs_and_stops() {
+        let thru = Arc::new(Thru::default());
+        let (send, received) = mpsc::sync_channel(1024);
+        thru.set_capture(Capture {
+            send,
+            started: Instant::now(),
+            dropped: Arc::default(),
+        });
+        thru.set_arp(Arp {
+            mode: ArpMode::Up,
+            step: Duration::from_millis(10),
+            octaves: 1,
+        });
+        thru.play([0x90, 60, 100]);
+        thru.play([0x90, 64, 100]);
+        std::thread::sleep(Duration::from_millis(120));
+        let notes = started(&received);
+        assert!(notes.len() >= 5, "clock produced {notes:?}");
+        assert!(notes.windows(2).all(|pair| pair[0] != pair[1]), "{notes:?}");
+        thru.set_arp(Arp::default());
+        // Turning it off releases the phrase and lets the thread exit.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(thru.live().notes.is_empty());
+        assert!(thru.live().clock.is_none());
+        // Plain thru again: notes pass and are returned for capture.
+        assert_eq!(thru.play([0x90, 60, 100]), Some([0x90, 60, 100]));
+    }
     #[test]
     fn validates_message_lengths_and_data_bytes() {
         assert_eq!(channel_message(&[0xc2, 12]), Some([0xc2, 12, 0]));
@@ -351,7 +719,7 @@ mod tests {
         let thru = Thru::default();
         let (old, old_out) = synth();
         thru.route(Some(old), 2);
-        assert_eq!(thru.play([0x98, 60, 90]), [0x92, 60, 90]);
+        assert_eq!(thru.play([0x98, 60, 90]), Some([0x92, 60, 90]));
         thru.play([0xb8, 64, 127]);
         thru.play([0xe8, 0, 80]);
         thru.play([0xb8, 1, 40]);
@@ -365,7 +733,7 @@ mod tests {
             [[0x82, 60, 0], [0xb2, 64, 0], [0xe2, 0, 64]]
         );
         assert!(sent(&new_out).is_empty());
-        assert_eq!(thru.play([0x90, 62, 1]), [0x95, 62, 1]);
+        assert_eq!(thru.play([0x90, 62, 1]), Some([0x95, 62, 1]));
         assert_eq!(sent(&new_out), [[0x95, 62, 1]]);
     }
 

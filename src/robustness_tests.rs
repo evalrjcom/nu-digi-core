@@ -126,3 +126,25 @@ fn tempo_display_fits_the_toolbar_field() {
     assert_eq!(crate::bpm_text(60_000_000.0 / 450_000.0), "133.333");
     assert_eq!(crate::bpm_text(120.000_000_000_1), "120");
 }
+
+/// Prints undo snapshot cost (`cargo test --release undo_snapshot -- --ignored --nocapture`).
+#[test]
+#[ignore = "benchmark"]
+fn undo_snapshot_cost() {
+    let mut song = Song::demo();
+    for t in 0..16 {
+        if song.tracks.len() <= t {
+            song.add_track();
+        }
+        for i in 0..4000_u64 {
+            song.tracks[t].add_note(i * 120, i * 120 + 100, 40 + ((i * 7) % 40) as u8, 90);
+        }
+    }
+    let start = std::time::Instant::now();
+    let mut undo = Vec::new();
+    for i in 0..32_u64 {
+        undo.push(song.clone());
+        song.tracks[(i % 16) as usize].add_note(i, i + 10, 60, 90); // One edited track per step.
+    }
+    eprintln!("BENCH 32 undo steps: {:?}", start.elapsed());
+}

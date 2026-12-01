@@ -167,6 +167,11 @@ enum Action {
     RecordBacking,
     MetronomeChanged,
     CountIn(u8),
+    /// Live arpeggiator mode for the hardware controller.
+    ArpMode(recording::ArpMode),
+    /// Arpeggiator notes per beat (2, 4, 6 or 8).
+    ArpRate(u8),
+    ArpOctaves(u8),
     CountSound(rhythm::Pattern),
     KeySignature,
     KeyStep(i8),
@@ -251,6 +256,10 @@ struct Model {
     follow_playhead: bool,
     mixer_scroll: usize,
     chords: Vec<(Tick, Option<harmony::Chord>)>,
+    /// Live arpeggiator: mode, notes per beat and octave span (pushed to `Thru`).
+    arp_mode: recording::ArpMode,
+    arp_rate: u8,
+    arp_octaves: u8,
     keys: Vec<(Tick, (i8, bool))>,
     track_view: bool,
     mixer: bool,
@@ -339,6 +348,9 @@ impl Model {
             follow_playhead: true,
             mixer_scroll: 0,
             chords: Vec::new(),
+            arp_mode: recording::ArpMode::Off,
+            arp_rate: 4,
+            arp_octaves: 1,
             keys: Vec::new(),
             high_key: 83,
             analysed: None,
@@ -645,6 +657,66 @@ impl Ui {
             ("Edit/Redo", Some('y'), Action::Redo),
             ("Edit/Set key signature…", None, Action::KeySignature),
             ("Edit/Transpose song…", None, Action::Transpose),
+            (
+                "Playback/Live Arpeggiator/Off",
+                None,
+                Action::ArpMode(recording::ArpMode::Off),
+            ),
+            (
+                "Playback/Live Arpeggiator/Up",
+                None,
+                Action::ArpMode(recording::ArpMode::Up),
+            ),
+            (
+                "Playback/Live Arpeggiator/Down",
+                None,
+                Action::ArpMode(recording::ArpMode::Down),
+            ),
+            (
+                "Playback/Live Arpeggiator/Up-Down",
+                None,
+                Action::ArpMode(recording::ArpMode::UpDown),
+            ),
+            (
+                "Playback/Live Arpeggiator/Chord Follow",
+                None,
+                Action::ArpMode(recording::ArpMode::ChordFollow),
+            ),
+            (
+                "Playback/Live Arpeggiator/Rate/Eighth notes",
+                None,
+                Action::ArpRate(2),
+            ),
+            (
+                "Playback/Live Arpeggiator/Rate/Sixteenth notes",
+                None,
+                Action::ArpRate(4),
+            ),
+            (
+                "Playback/Live Arpeggiator/Rate/Sixteenth triplets",
+                None,
+                Action::ArpRate(6),
+            ),
+            (
+                "Playback/Live Arpeggiator/Rate/Thirty-second notes",
+                None,
+                Action::ArpRate(8),
+            ),
+            (
+                "Playback/Live Arpeggiator/Octaves/1",
+                None,
+                Action::ArpOctaves(1),
+            ),
+            (
+                "Playback/Live Arpeggiator/Octaves/2",
+                None,
+                Action::ArpOctaves(2),
+            ),
+            (
+                "Playback/Live Arpeggiator/Octaves/3",
+                None,
+                Action::ArpOctaves(3),
+            ),
             ("Playback/Count-in/Off", None, Action::CountIn(0)),
             ("Playback/Count-in/1 bar", None, Action::CountIn(4)),
             ("Playback/Count-in/2 bars", None, Action::CountIn(8)),
@@ -1040,7 +1112,7 @@ impl Ui {
         // Studio's Select/Pencil selector, extended with Orch's velocity and chord tools.
         let mut roll_tool = Choice::new(124, 633, 107, 26, None);
         roll_tool.add_choice(
-            "Pencil|Select|Velocity|Chord tone|Chord shape|1st inversion|Arp up|Arp down|Fit motif",
+            "Pencil|Select|Velocity|Chord tone|Chord shape|1st inversion|Arp up|Arp down|Strum|Fit motif",
         );
         roll_tool.set_value(0);
         roll_tool.set_tooltip(
@@ -1331,6 +1403,10 @@ impl Ui {
     }
 
     fn sync(&mut self, model: &mut Model) {
+        // Edits move chords and tempo; keep the live arpeggiator current.
+        if model.arp_mode != recording::ArpMode::Off {
+            push_arp(self, model);
+        }
         if self.keyboard.connected() || model.midi_monitor.is_some() {
             match connect_piano(self, model) {
                 Ok(()) => self.piano_error = None,
@@ -1601,6 +1677,10 @@ impl Ui {
         let tick = (model.tick_at_time)(micros);
         if tick != model.playhead {
             model.playhead = tick;
+            // Tempo changes and chord changes reach the live arpeggiator as they pass.
+            if model.arp_mode != recording::ArpMode::Off {
+                push_arp(self, model);
+            }
             let beat = tick / u64::from(model.song.ppq);
             if model.follow_playhead && (beat < model.view_beat || beat >= model.view_beat + BEATS)
             {
@@ -2527,6 +2607,31 @@ fn tick_time(clock: &dyn Fn(u64) -> Tick, tick: Tick, duration: u64) -> u64 {
     low
 }
 
+/// Pushes the arpeggiator settings, tempo and (for Chord Follow) the chord at the
+/// playhead to the live MIDI route. Cheap and idempotent: `Thru` ignores repeats.
+fn push_arp(ui: &Ui, model: &Model) {
+    let thru = ui.keyboard.thru();
+    // The step follows the tempo at the playhead; rate is notes per beat.
+    let beat = model.song.beat_micros_at(model.playhead);
+    let step = std::time::Duration::from_micros(beat / u64::from(model.arp_rate.max(1)));
+    thru.set_arp(recording::Arp {
+        mode: model.arp_mode,
+        step,
+        octaves: model.arp_octaves,
+    });
+    if model.arp_mode == recording::ArpMode::ChordFollow {
+        let index = model
+            .chords
+            .partition_point(|&(at, _)| at <= model.playhead);
+        let chord = index
+            .checked_sub(1)
+            .and_then(|i| model.chords[i].1)
+            .map(harmony::Chord::pitch_classes)
+            .unwrap_or_default();
+        thru.set_chord(&chord);
+    }
+}
+
 fn halt_playback(model: &mut Model) {
     if let Some(playback) = model.playback.take() {
         model.jump_cue = None;
@@ -2606,6 +2711,27 @@ fn apply(
                 }
             }
             connected?;
+        }
+        Action::ArpMode(mode) => {
+            model.arp_mode = mode;
+            push_arp(ui, model);
+            ui.status.set_label(match mode {
+                recording::ArpMode::Off => "Live arpeggiator off",
+                recording::ArpMode::Up => "Arpeggiator: up (hold keys on the controller)",
+                recording::ArpMode::Down => "Arpeggiator: down (hold keys on the controller)",
+                recording::ArpMode::UpDown => "Arpeggiator: up-down (hold keys on the controller)",
+                recording::ArpMode::ChordFollow => {
+                    "Arpeggiator: follows the chord at the playhead (hold a key for the register)"
+                }
+            });
+        }
+        Action::ArpRate(rate) => {
+            model.arp_rate = rate;
+            push_arp(ui, model);
+        }
+        Action::ArpOctaves(octaves) => {
+            model.arp_octaves = octaves;
+            push_arp(ui, model);
         }
         Action::CountIn(beats) => {
             model.count_beats = beats;
