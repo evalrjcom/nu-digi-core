@@ -182,6 +182,13 @@ impl Live {
         sent
     }
 
+    /// Ends the sounding arpeggiator note, in the output and in a running take.
+    fn end_step(&mut self) {
+        if let Some(key) = self.sounding.take() {
+            self.emit([0x80 | self.channel, key, 0]);
+        }
+    }
+
     /// Sends and tracks a generated note message, and queues it for capture.
     fn emit(&mut self, bytes: [u8; 3]) {
         match bytes[0] & 0xf0 {
@@ -235,9 +242,7 @@ impl Live {
     /// length changed replayed the first note when a second key joined).
     fn step(&mut self) {
         let keys = self.pattern();
-        if let Some(previous) = self.sounding.take() {
-            self.emit([0x80 | self.channel, previous, 0]);
-        }
+        self.end_step();
         let (Some(&low), Some(&high)) = (keys.first(), keys.last()) else {
             self.last = None;
             return;
@@ -319,12 +324,15 @@ impl Thru {
                 (0x80 | 0x90, _) => {
                     live.held.remove(&bytes[1]);
                     if live.held.is_empty() {
-                        if let Some(key) = live.sounding.take() {
-                            let channel = live.channel;
-                            live.emit([0x80 | channel, key, 0]);
-                        }
+                        live.end_step();
                     }
                     return None;
+                }
+                // FIX: a panic (All Sound Off / All Notes Off) must also stop the
+                // arpeggiator; it used to keep playing the keys it still held.
+                (0xb0, _) if matches!(bytes[1], 120 | 123) => {
+                    live.held.clear();
+                    live.end_step();
                 }
                 _ => {}
             }
@@ -373,6 +381,9 @@ impl Thru {
             return;
         }
         if live.arp.mode != arp.mode {
+            // FIX: `release` does not feed the take, so end the arpeggiated note first
+            // or a mode change mid-take left it sustaining to the end of the recording.
+            live.end_step();
             live.release();
         }
         live.arp = arp;
@@ -610,6 +621,21 @@ mod tests {
             .filter(|(_, bytes)| bytes[0] & 0xf0 == 0x90)
             .map(|(_, bytes)| bytes[1])
             .collect()
+    }
+
+    #[test]
+    fn panic_and_mode_change_end_the_arpeggiated_note() {
+        for stop in [None, Some(123_u8), Some(120)] {
+            let (thru, received) = arp_thru(ArpMode::Up, 1);
+            thru.play([0x90, 60, 90]);
+            match stop {
+                Some(cc) => drop(thru.play([0xb0, cc, 0])),
+                None => thru.set_arp(Arp::default()),
+            }
+            let events: Vec<_> = received.try_iter().map(|(_, b)| (b[0], b[1])).collect();
+            assert_eq!(events, [(0x90, 60), (0x80, 60)], "{stop:?}");
+            assert!(thru.live().held.is_empty());
+        }
     }
 
     #[test]

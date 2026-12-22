@@ -1,5 +1,5 @@
 use crate::{
-    song::{Result, Song},
+    song::{new_temp, persist, Result, Song},
     wave::{Clip, ClipEdit, Wave},
 };
 use std::{
@@ -31,9 +31,10 @@ pub fn save_with_media(song: &Song, path: &Path) -> Result<()> {
         .tempdir_in(&root)?;
     let mut references = HashMap::new();
     for clip in song.tracks.iter().flat_map(|track| &track.clips) {
-        // FIX: media already inside the project folder (e.g. from an earlier portable
-        // save) is portable as is; re-copying it grew the folder on every save.
-        if clip.wave.path.starts_with(&root) {
+        // FIX: skip only media an earlier portable save gathered (or that sits beside
+        // the project). Skipping everything below the folder meant saving into a home
+        // folder gathered nothing, so copying the project elsewhere lost its audio.
+        if is_gathered(&clip.wave.path, &root) {
             continue;
         }
         let index = references.len();
@@ -73,7 +74,7 @@ fn save_with_references(
         .unwrap_or(Path::new("."));
     let root = parent.canonicalize()?;
     // PERF: buffer the many small header/clip/envelope writes into few syscalls.
-    let mut file = std::io::BufWriter::new(tempfile::NamedTempFile::new_in(parent)?);
+    let mut file = std::io::BufWriter::new(new_temp(parent)?);
     file.write_all(MAGIC)?;
     let midi = song.encode_project_midi()?;
     write_blob(&mut file, &midi)?;
@@ -115,10 +116,20 @@ fn save_with_references(
         file.write_all(&[0])?;
     }
     let file = file.into_inner().map_err(|error| error.into_error())?;
-    // FIX: flush data before the atomic rename so a crash cannot leave an empty project.
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    persist(file, path)
+}
+
+fn is_gathered(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        let mut parts = relative.components();
+        let first = parts.next();
+        parts.next().is_none()
+            || first.is_some_and(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .starts_with("studio-media-")
+            })
+    })
 }
 
 /// FIX: media inside the project folder is stored relative with `/` separators, so a
@@ -329,6 +340,18 @@ fn read_blob<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_gathered_or_adjacent_media_is_left_in_place() {
+        let root = Path::new("/home/me");
+        assert!(is_gathered(&root.join("beside.wav"), root));
+        assert!(is_gathered(&root.join("studio-media-x1/0-a.wav"), root));
+        assert!(!is_gathered(
+            &root.join(".config/recordings/take.wav"),
+            root
+        ));
+        assert!(!is_gathered(Path::new("/mnt/usb/take.wav"), root));
+    }
 
     #[test]
     fn media_references_are_portable_between_platforms() {

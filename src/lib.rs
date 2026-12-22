@@ -22,6 +22,7 @@ mod robustness_tests;
 mod settings;
 mod song;
 mod song_builder;
+mod theme;
 mod track_view;
 mod vst;
 mod wave;
@@ -155,6 +156,8 @@ enum Action {
     BusValue(usize, usize, i16),
     MixPreset(bool, i8, i8, u8),
     Effects,
+    Shortcuts,
+    About,
     MixerValue(usize, usize, u8),
     Seek(Tick),
     Step(usize, usize, i16),
@@ -551,6 +554,7 @@ fn menu_item(
 }
 
 struct Ui {
+    shortcuts: Window,
     devices: Window,
     effects: Window,
     win: Window,
@@ -604,16 +608,15 @@ struct Ui {
 
 impl Ui {
     fn new(tx: app::Sender<Action>, model: &Rc<RefCell<Model>>) -> Self {
-        app::set_scheme(app::Scheme::Gleam);
-        app::background(36, 44, 60);
-        app::background2(25, 32, 47);
-        app::foreground(229, 236, 246);
+        // UI: flat theme shared by both editions (was the glossy Gleam scheme).
+        theme::apply();
         let mut win = Window::new(80, 55, WIDTH, HEIGHT, edition::current().name);
         win.set_color(BG);
         win.size_range(1160, 690, 0, 0);
 
         let mut menu = MenuBar::new(0, 0, WIDTH, 36, None);
         menu.set_color(PANEL);
+        menu.set_frame(FrameType::FlatBox);
         for (path, key, action) in [
             ("File/New", Some('n'), Action::New),
             (
@@ -983,13 +986,26 @@ impl Ui {
         ] {
             menu_item(&mut menu, path, key, tx, action);
         }
+        // UI: discoverable help; F1 is the conventional key.
+        for (path, shortcut, action) in [
+            (
+                "Help/Keyboard Shortcuts",
+                Shortcut::from_key(Key::F1),
+                Action::Shortcuts,
+            ),
+            ("Help/About", Shortcut::None, Action::About),
+        ] {
+            menu.add(path, shortcut, MenuFlag::Normal, move |_| tx.send(action));
+        }
 
         let mut play = button(16, 43, 45, "@>", tx, Action::Play);
         play.set_color(ACCENT);
         play.set_label_color(BG);
         button(65, 43, 45, "@square", tx, Action::Stop).set_tooltip("Stop");
         play.set_tooltip("Play");
-        let looping = fltk::button::ToggleButton::new(165, 43, 68, 29, "Loop");
+        let mut looping = fltk::button::ToggleButton::new(165, 43, 68, 29, "Loop");
+        looping.set_selection_color(theme::ACTIVE);
+        looping.set_tooltip("Loop playback from the start when it reaches the end");
         let clock = flat_label(246, 43, 100, 29, "00:00.0", 17, ACCENT);
         let mut chord = flat_label(344, 43, 68, 29, "—", 13, TEXT);
         chord.set_frame(FrameType::DownBox);
@@ -1034,7 +1050,8 @@ impl Ui {
             arrow.set_tooltip(hint);
             arrow.emit(tx, Action::TempoStep(step));
         }
-        button(804, 43, 125, "Audio / MIDI…", tx, Action::Devices);
+        button(804, 43, 125, "Audio / MIDI…", tx, Action::Devices)
+            .set_tooltip("MIDI controller, audio devices and SoundFont");
 
         flat_label(16, 85, 37, 25, "View", 13, SUBTLE);
         let mut add_track = button(232, 83, 68, "+ Add", tx, Action::AddTrack);
@@ -1053,7 +1070,8 @@ impl Ui {
             }
         });
         piano_track.hide();
-        button(16, 633, 100, "Presets…", tx, Action::BrowsePresets);
+        button(16, 633, 100, "Presets…", tx, Action::BrowsePresets)
+            .set_tooltip("Choose an instrument for the selected track");
         menu.add(
             "Playback/Play or pause",
             Shortcut::None,
@@ -1069,16 +1087,19 @@ impl Ui {
             field.set_trigger(fltk::enums::CallbackTrigger::EnterKey);
             field.emit(tx, Action::View);
         }
-        let go = button(496, 83, 48, "Go", tx, Action::View);
+        let mut go = button(496, 83, 48, "Go", tx, Action::View);
+        go.set_tooltip("Jump to the first beat and top key entered here");
         let snap_label = flat_label(710, 85, 42, 25, "Snap", 13, SUBTLE);
         let mut snap = Choice::new(752, 84, 93, 28, None);
         snap.add_choice("Quarter|Eighth|16th|32nd");
         snap.set_value(2);
+        snap.set_tooltip("Grid that drawn, moved and quantized notes snap to");
         snap.emit(tx, Action::View);
         let length_label = flat_label(872, 85, 77, 25, "New length", 13, SUBTLE);
         let mut length = Choice::new(951, 84, 93, 28, None);
         length.add_choice("Quarter|Eighth|16th|32nd");
         length.set_value(2);
+        length.set_tooltip("Length of a note added with one click");
 
         let mut arrangement = Frame::new(16, 120, WIDTH - 32, 230, None);
         let preview = Rc::new(std::cell::Cell::new(None));
@@ -1139,6 +1160,7 @@ impl Ui {
         toggle_editor.set_value(0);
         toggle_editor.emit(tx, Action::ToggleEditor);
         let mut metronome = fltk::button::ToggleButton::new(945, 43, 116, 29, "Metronome");
+        metronome.set_selection_color(theme::ACTIVE);
         metronome.set_tooltip("Toggle the click or drum pattern, including during playback.");
         metronome.emit(tx, Action::MetronomeChanged);
         let mut rhythm = Choice::new(1049, 84, 115, 28, None);
@@ -1316,7 +1338,15 @@ impl Ui {
                 (height - split - RULER).max(1),
             );
         });
-        win.set_callback(move |_| tx.send(Action::Quit));
+        // FIX: FLTK turns an unhandled Esc into a window close, which quit the app
+        // at once when nothing was unsaved. Esc now only discards a chord preview.
+        win.set_callback(move |_| {
+            if app::event() == Event::Shortcut && app::event_key() == Key::Escape {
+                tx.send(Action::CancelPattern);
+            } else {
+                tx.send(Action::Quit);
+            }
+        });
         let mut effects = Window::new(180, 160, 400, 188, "SoundFont effects");
         effects.set_color(BG);
         for (index, label) in ["Reverb", "Chorus", "Delay"].into_iter().enumerate() {
@@ -1341,7 +1371,9 @@ impl Ui {
         button(12, 466, 150, "Apply to track", tx, Action::Preset);
         button(174, 466, 150, "Load SF2…", tx, Action::LoadFont);
         preset_window.end();
+        let shortcuts = theme::shortcuts_window();
         Self {
+            shortcuts,
             effects,
             win,
             arrangement,
@@ -2342,17 +2374,6 @@ fn draw_grid(grid: &Frame, model: &Model) {
         let top = y + RULER + row * height / ROWS;
         let bottom = y + RULER + (row + 1) * height / ROWS;
         draw::draw_rect_fill(
-            x,
-            top,
-            roll_gutter(model),
-            bottom - top,
-            if black {
-                BG
-            } else {
-                Color::from_rgb(48, 59, 78)
-            },
-        );
-        draw::draw_rect_fill(
             x + roll_gutter(model),
             top,
             width,
@@ -2364,22 +2385,15 @@ fn draw_grid(grid: &Frame, model: &Model) {
             },
         );
         draw::set_draw_color(Color::from_rgb(53, 66, 85));
-        draw::draw_line(x, bottom - 1, x + w, bottom - 1);
-        draw::set_draw_color(if chord_tones & (1 << (key % 12)) != 0 {
-            ACCENT
-        } else {
-            SUBTLE
-        });
-        let name = [
-            "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
-        ][(key % 12) as usize];
-        draw::draw_text2(
-            &format!("{name}{}", i32::from(key / 12) - 1),
-            x + 5,
+        draw::draw_line(x + roll_gutter(model), bottom - 1, x + w, bottom - 1);
+        // UI: a keyboard in the gutter instead of a wide empty column of names.
+        theme::draw_keys(
+            x,
             top,
-            roll_gutter(model) - 5,
+            roll_gutter(model),
             bottom - top,
-            Align::Inside | Align::Left,
+            key,
+            chord_tones & (1 << (key % 12)) != 0,
         );
     }
     let next_step = model.step - first_tick % model.step;
@@ -2695,11 +2709,20 @@ fn apply(
                 | Action::View
                 | Action::Lane(..)
                 | Action::ToggleEditor
+                // Live performance controls are safe during a take.
+                | Action::ArpMode(..)
+                | Action::ArpRate(..)
+                | Action::ArpOctaves(..)
+                | Action::CancelPattern
+                | Action::Shortcuts
+                | Action::About
         )
     {
         return Err("Press Stop to finish the take first.".into());
     }
     match action {
+        Action::Shortcuts => ui.shortcuts.show(),
+        Action::About => dialog::message_default(&theme::about()),
         Action::Devices => ui.devices.show(),
         Action::MidiInputChanged => {
             let connected = connect_midi_input(ui, model);

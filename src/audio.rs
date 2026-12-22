@@ -217,6 +217,18 @@ fn is_track_local(status: u8, controller: u8) -> bool {
 }
 
 // Events exactly on the loop end still belong to the outgoing iteration.
+/// Packets still unsent when a finished (non-looping) audio clock reached `position`.
+/// A clock that stopped short of the end (stream failure) sends nothing beyond it.
+fn final_tail(timeline: &Timeline, next: usize, position: u64) -> &[Packet] {
+    let limit = if position >= timeline.duration {
+        u64::MAX
+    } else {
+        position
+    };
+    let pending = timeline.packets.get(next..).unwrap_or_default();
+    &pending[..pending.partition_point(|packet| packet.micros <= limit)]
+}
+
 fn loop_tail(timeline: &Timeline, next: usize) -> &[Packet] {
     let pending = &timeline.packets[next..];
     let end = pending.partition_point(|packet| packet.micros <= timeline.duration);
@@ -628,7 +640,7 @@ impl Playback {
                         }
                         state.done.store(
                             !renderer.looping && renderer.frame >= renderer.end_frame,
-                            Ordering::Relaxed,
+                            Ordering::Release,
                         );
                     },
                     move |err| {
@@ -804,7 +816,19 @@ impl Playback {
                     }
                     if let Some(clock) = &audio_clock {
                         // `done` is stale until a pending seek lands.
-                        if pending_seek.is_none() && clock.done.load(Ordering::Relaxed) {
+                        if pending_seek.is_none() && clock.done.load(Ordering::Acquire) {
+                            // FIX (#19): the WAV clock can finish between two polls;
+                            // send what became due in that last block before stopping.
+                            let end = clock.position.load(Ordering::Acquire);
+                            for packet in final_tail(&timeline, index, end) {
+                                active[usize::from(packet.bytes[0] & 15)] = true;
+                                if let Err(err) =
+                                    send_midi(&connection, &packet.bytes[..packet.len])
+                                {
+                                    let _ = error_tx.send(err.to_string());
+                                    break;
+                                }
+                            }
                             break;
                         }
                         thread::park_timeout(Duration::from_millis(1));
@@ -971,7 +995,7 @@ fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = crate::song::new_temp(parent)?;
     let mut output = hound::WavWriter::new(
         // PERF: 1 MiB buffer; stem exports write several long files back to back.
         std::io::BufWriter::with_capacity(1 << 20, temp.as_file_mut()),
@@ -999,10 +1023,7 @@ fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<(
         block.flush()?;
     }
     output.finalize()?;
-    // FIX: flush file data before the rename so a crash cannot leave an empty WAV.
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    crate::song::persist(temp, path)
 }
 
 #[cfg(test)]

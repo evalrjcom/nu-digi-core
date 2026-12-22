@@ -277,7 +277,13 @@ fn suggest_next(text: &str) -> Vec<String> {
         return Vec::new(); // The sequence itself is invalid; the parser will report it.
     };
     let home = if roman { 0 } else { first.root };
-    let minor_key = first.root == home && first.intervals.get(1) == Some(&3);
+    // FIX: judge the mode by the first tonic chord, as `generate` does; a minor
+    // cadence opening on ii or V ("iim7b5 V7 i7") was treated as major.
+    let minor_key = tokens
+        .iter()
+        .filter_map(|token| parse_chord(token, 0).ok())
+        .find(|chord| chord.root == home)
+        .is_some_and(|chord| chord.intervals.get(1) == Some(&3));
     let degree = (chord.root + 12 - home) % 12;
     let dominant = chord.intervals == [0, 4, 7, 10];
     use Quality::*;
@@ -624,6 +630,7 @@ mod tests {
         // Minor key from the opening chord, with flat-degree spelling.
         assert_eq!(suggest_next("i bVI"), ["iv", "bVII", "V7"]);
         assert_eq!(suggest_next("i bVII"), ["bIII", "i", "bVI"]);
+        assert_eq!(suggest_next("iim7b5 V7 i7"), ["iv", "bVI", "V7"]);
         // Letter names keep letter names, relative to the first chord.
         assert_eq!(suggest_next("G D Em"), ["Am", "C", "D"]);
         assert_eq!(suggest_next("Am Dm"), ["E7", "Am", "G"]);
