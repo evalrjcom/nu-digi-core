@@ -219,9 +219,14 @@ fn setting_value(message: MidiMessage, cc: Option<u8>) -> Option<u8> {
 /// Temporary file for an atomic save. FIX: `NamedTempFile` defaults to mode 0600, so
 /// every saved song, project and WAV became owner-only; follow the umask instead.
 pub(crate) fn new_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
+    let builder = tempfile::Builder::new();
+    // Rebound only on Unix, so other platforms have no unused `mut`.
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let builder = {
+        let mut builder = builder;
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        builder
+    };
     builder.tempfile_in(parent)
 }
 
