@@ -68,3 +68,4 @@ NU_DIGI_SF2=/path/to/font.sf2 cargo test -- --ignored
 - Fixed: "Save project with media" gathers audio from subfolders; saved files keep normal
   permissions; the last MIDI events are no longer dropped at the end of hybrid playback.
 - Interface: flat theme, piano-key gutter, more tooltips, Help menu (F1 for shortcuts).
+- Note: this release was not checked on macOS (no CI runner was available).
