@@ -299,10 +299,11 @@ pub fn export(song: &Song, path: &Path) -> Result<Summary> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let io = |error: std::io::Error| format!("Could not write {}: {error}", path.display());
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+    let mut file = crate::song::new_temp(parent).map_err(io)?;
     file.write_all(&bytes).map_err(io)?;
-    file.as_file().sync_all().map_err(io)?;
-    file.persist(path).map_err(|error| io(error.error))?;
+    // FIX: shared atomic save keeps normal file permissions (was owner-only).
+    crate::song::persist(file, path)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     Ok(summary)
 }
 

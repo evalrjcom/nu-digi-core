@@ -178,7 +178,7 @@ pub fn paint_lane(
             .collect();
         model.checkpoint();
         model.selected.clear();
-        model.song.tracks[model.track].paint_controller(cc, &points);
+        model.song.tracks[model.track].paint_controller(cc, &points, model.step);
     }
     Ok(())
 }

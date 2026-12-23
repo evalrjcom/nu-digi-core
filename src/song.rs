@@ -216,6 +216,32 @@ fn setting_value(message: MidiMessage, cc: Option<u8>) -> Option<u8> {
     }
 }
 
+/// Temporary file for an atomic save. FIX: `NamedTempFile` defaults to mode 0600, so
+/// every saved song, project and WAV became owner-only; follow the umask instead.
+pub(crate) fn new_temp(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let builder = tempfile::Builder::new();
+    // Rebound only on Unix, so other platforms have no unused `mut`.
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = builder;
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        builder
+    };
+    builder.tempfile_in(parent)
+}
+
+/// Flushes `file` and atomically renames it over `path`, keeping an existing file's
+/// permissions. The flush prevents a power loss from leaving an empty file.
+pub(crate) fn persist(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Ok(existing) = std::fs::metadata(path) {
+        file.as_file().set_permissions(existing.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 /// Unshares copy-on-write data before an edit (see `Track::events`). A free function
 /// borrows only the field, so the track's other fields stay usable in the same expression.
 fn cow<T: Clone>(shared: &mut std::sync::Arc<T>) -> &mut T {
@@ -365,14 +391,22 @@ impl Track {
 
     /// Replace the controller values at the painted ticks. Painted events go first
     /// so that, after the stable tick sort, automation precedes a same-tick attack.
-    pub fn paint_controller(&mut self, cc: u8, points: &[(Tick, u8)]) {
-        let replaced: std::collections::HashSet<_> = points.iter().map(|p| p.0).collect();
+    pub fn paint_controller(&mut self, cc: u8, points: &[(Tick, u8)], step: Tick) {
+        // FIX: replace everything the stroke covers, not only the painted ticks;
+        // denser recorded automation between grid points survived and fought the curve.
+        let (Some(first), Some(last)) = (
+            points.iter().map(|p| p.0).min(),
+            points.iter().map(|p| p.0).max(),
+        ) else {
+            return;
+        };
+        let covered = first..=last.saturating_add(step.saturating_sub(1));
         let channel = self.channel;
         cow(&mut self.events).retain(|(tick, event)| {
             !matches!(
                 event,
                 Event::Midi(ch, MidiMessage::Controller { controller, .. })
-                    if *ch == channel && controller.as_int() == cc && replaced.contains(tick)
+                    if *ch == channel && controller.as_int() == cc && covered.contains(tick)
             )
         });
         let mut painted: Vec<_> = points
@@ -1366,12 +1400,9 @@ impl Song {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut file = new_temp(parent)?;
         std::io::Write::write_all(&mut file, &bytes)?;
-        // FIX: flush before the rename; otherwise a power loss can leave a zero-length file.
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        persist(file, path)
     }
 
     pub fn timeline(&self) -> Timeline {
@@ -1564,6 +1595,33 @@ mod tests {
             &song.tracks[1].events,
             &snapshot.tracks[1].events
         ));
+    }
+
+    #[test]
+    fn painting_automation_replaces_points_between_grid_steps() {
+        let mut track = Track::default();
+        track.paint_controller(11, &[(0, 1), (50, 2), (130, 3), (400, 4)], 1);
+        track.paint_controller(11, &[(0, 90), (120, 91)], 120);
+        assert_eq!(
+            track.controller_points(11).collect::<Vec<_>>(),
+            [(0, 90), (120, 91), (400, 4)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_existing_file_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song.mid");
+        Song::demo().save(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+        Song::demo().save(&path)?;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o640
+        );
+        Ok(())
     }
 
     #[test]
@@ -1972,8 +2030,8 @@ mod tests {
     fn painted_controller_precedes_same_tick_attack_and_replaces_values() {
         let mut song = Song::new();
         song.tracks[0].add_note(0, 480, 60, 96);
-        song.tracks[0].paint_controller(11, &[(0, 40), (240, 90)]);
-        song.tracks[0].paint_controller(11, &[(240, 70)]);
+        song.tracks[0].paint_controller(11, &[(0, 40), (240, 90)], 1);
+        song.tracks[0].paint_controller(11, &[(240, 70)], 1);
         assert_eq!(
             song.tracks[0].controller_points(11).collect::<Vec<_>>(),
             [(0, 40), (240, 70)]

@@ -1,4 +1,4 @@
-# nu-digi-core 0.2.0
+# nu-digi-core 0.3.0
 
 The shared engine and FLTK interface behind two apps:
 
@@ -58,3 +58,14 @@ The ignored SoundFont render test reads `NU_DIGI_SF2`:
 ```sh
 NU_DIGI_SF2=/path/to/font.sf2 cargo test -- --ignored
 ```
+
+## Changes in 0.3.0
+
+- Fixed: Esc no longer closes the app; a MIDI panic stops the live arpeggiator, and
+  changing its mode mid-take no longer leaves a note sustaining.
+- Fixed: painting automation replaces all points under the stroke; "Suggest next chord"
+  recognises minor keys that open on ii or V.
+- Fixed: "Save project with media" gathers audio from subfolders; saved files keep normal
+  permissions; the last MIDI events are no longer dropped at the end of hybrid playback.
+- Interface: flat theme, piano-key gutter, more tooltips, Help menu (F1 for shortcuts).
+- Note: this release was not checked on macOS (no CI runner was available).
