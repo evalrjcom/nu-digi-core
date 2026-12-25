@@ -594,8 +594,11 @@ struct Ui {
     navigation_tools: Vec<fltk::widget::Widget>,
 
     status: Frame,
+    track_context: Frame,
     commit_pattern: Button,
     clock: Frame,
+    play: Button,
+    record: Button,
     chord: Frame,
     key_signature: Frame,
     transpose_amount: Frame,
@@ -612,7 +615,8 @@ impl Ui {
         theme::apply();
         let mut win = Window::new(80, 55, WIDTH, HEIGHT, edition::current().name);
         win.set_color(BG);
-        win.size_range(1160, 690, 0, 0);
+        // The rightmost controls end at x=1164; keep their full 16 px margin.
+        win.size_range(WIDTH, 690, 0, 0);
 
         let mut menu = MenuBar::new(0, 0, WIDTH, 36, None);
         menu.set_color(PANEL);
@@ -998,14 +1002,15 @@ impl Ui {
             menu.add(path, shortcut, MenuFlag::Normal, move |_| tx.send(action));
         }
 
-        let mut play = button(16, 43, 45, "@>", tx, Action::Play);
+        let mut play = button(16, 43, 58, "Play", tx, Action::TogglePlayback);
         play.set_color(ACCENT);
         play.set_label_color(BG);
-        button(65, 43, 45, "@square", tx, Action::Stop).set_tooltip("Stop");
-        play.set_tooltip("Play");
-        let mut looping = fltk::button::ToggleButton::new(165, 43, 68, 29, "Loop");
+        button(79, 43, 48, "Stop", tx, Action::Stop)
+            .set_tooltip("Stop playback or keep the recording; click twice to rewind");
+        play.set_tooltip("Play or pause (Space)");
+        let mut looping = fltk::button::ToggleButton::new(187, 43, 51, 29, "Loop");
         looping.set_selection_color(theme::ACTIVE);
-        looping.set_tooltip("Loop playback from the start when it reaches the end");
+        looping.set_tooltip("Loop playback from the cue");
         let clock = flat_label(246, 43, 100, 29, "00:00.0", 17, ACCENT);
         let mut chord = flat_label(344, 43, 68, 29, "—", 13, TEXT);
         chord.set_frame(FrameType::DownBox);
@@ -1168,8 +1173,8 @@ impl Ui {
         rhythm.set_value(0);
         rhythm.set_tooltip("Metronome sound or drum pattern");
         rhythm.emit(tx, Action::MetronomeChanged);
-        let mut record = button(114, 43, 45, "@circle", tx, Action::Record);
-        record.set_label_color(Color::Red);
+        let mut record = button(132, 43, 50, "Rec", tx, Action::Record);
+        record.set_label_color(Color::from_rgb(255, 139, 146));
         record.set_tooltip("Start a new MIDI take. Press Stop to keep it.");
 
         let mut piano_dock = button(1035, 631, 129, "Virtual piano", tx, Action::VirtualKeyboard);
@@ -1179,7 +1184,7 @@ impl Ui {
         let mut commit_pattern = button(600, 683, 129, "Commit pattern", tx, Action::CommitPattern);
         commit_pattern.set_tooltip("Add the previewed chord or motif notes. Esc discards them.");
         commit_pattern.hide();
-        let status = flat_label(
+        let mut status = flat_label(
             16,
             682,
             570,
@@ -1188,6 +1193,20 @@ impl Ui {
             13,
             SUBTLE,
         );
+
+        status.set_align(Align::Inside | Align::Left | Align::Clip);
+        // Full error messages and export paths may be wider than the status strip.
+        status.handle(|frame, event| {
+            if event == Event::Enter {
+                frame.set_tooltip(&frame.label());
+            }
+            false
+        });
+
+        // Keep the active instrument visible in the full piano roll and mixer as well
+        // as in the arrangement. The footer remains available in every view.
+        let mut track_context = flat_label(746, 682, 418, 32, "", 13, TEXT);
+        track_context.set_align(Align::Inside | Align::Right | Align::Clip);
 
         let piano_tools = vec![
             roll_tool.as_base_widget(),
@@ -1307,11 +1326,18 @@ impl Ui {
             mixer_scroll.clone(),
         );
         let data = model.clone();
+        let footer = track_context.as_widget_ptr() as usize;
         win.resize_callback(move |_, _, _, w, h| {
             for (widget, (x, y, width, height)) in &anchored {
                 let mut widget = widget.clone();
                 let py = if *y >= 631 { y + h - HEIGHT } else { *y };
-                widget.resize(*x, py, if *y == 0 { w } else { *width }, *height);
+                // The right-aligned active-track footer should follow the window edge.
+                let px = if widget.as_widget_ptr() as usize == footer {
+                    x + w - WIDTH
+                } else {
+                    *x
+                };
+                widget.resize(px, py, if *y == 0 { w } else { *width }, *height);
             }
             let mut grid = layout_grid.clone();
             let mut tracks = layout_tracks.clone();
@@ -1412,8 +1438,11 @@ impl Ui {
             piano_tools,
 
             status,
+            track_context,
             commit_pattern,
             clock,
+            play,
+            record,
             chord,
             key_signature,
             transpose_amount,
@@ -1492,6 +1521,14 @@ impl Ui {
             self.piano_track.show();
         }
         let track = &model.song.tracks[model.track];
+        let context = format!(
+            "Track {} · {} · {}",
+            model.track + 1,
+            track.name(),
+            gm::resolved(track, model.font.as_deref())
+        );
+        self.track_context.set_label(&context);
+        self.track_context.set_tooltip(&context);
         self.preset.select(self.preset_line(track));
         self.bpm.set_value(&bpm_text(model.song.bpm()));
         self.beat.set_value(&(model.view_beat + 1).to_string());
@@ -1645,6 +1682,41 @@ impl Ui {
     }
 
     fn update_music_display(&mut self, model: &Model) {
+        // Read the transport state here so keyboard actions and natural completion
+        // update the same controls as mouse clicks.
+        let playing = model.playback.as_ref().is_some_and(|playback| {
+            !playback.progress.paused.load(Ordering::Relaxed)
+                && !playback.progress.done.load(Ordering::Relaxed)
+        });
+        let play_label = if playing { "Pause" } else { "Play" };
+        if self.play.label() != play_label {
+            self.play.set_label(play_label);
+            self.play
+                .set_color(if playing { theme::ACTIVE } else { ACCENT });
+            self.play.set_label_color(if playing { TEXT } else { BG });
+        }
+        let recording = model.recording.is_some();
+        // Playback and a new take are unavailable while recording or bouncing.
+        // Mirror the action guards instead of leaving apparently clickable controls.
+        let busy = recording || model.vst_bounce_in_progress;
+        if self.play.active() == busy {
+            if busy {
+                self.play.deactivate();
+                self.record.deactivate();
+            } else {
+                self.play.activate();
+                self.record.activate();
+            }
+        }
+        let record_label = if recording { "REC ●" } else { "Rec" };
+        if self.record.label() != record_label {
+            self.record.set_label(record_label);
+            self.record.set_color(if recording {
+                Color::from_rgb(116, 40, 54)
+            } else {
+                PANEL
+            });
+        }
         let key = model
             .keys
             .get(
@@ -1688,11 +1760,7 @@ impl Ui {
         let dock = if self.keyboard.docked() {
             if model.recording.is_some() {
                 "Docked · REC"
-            } else if model
-                .playback
-                .as_ref()
-                .is_some_and(|playback| !playback.progress.paused.load(Ordering::Relaxed))
-            {
+            } else if playing {
                 "Docked · PLAY"
             } else {
                 "Piano docked"
@@ -2489,7 +2557,15 @@ fn choose(kind: dialog::NativeFileChooserType, title: &str, filter: &str) -> Opt
                 | dialog::NativeFileChooserOptions::UseFilterExt,
         );
     }
-    chooser.show();
+    // FLTK can retain a filename even when the native dialog fails or is cancelled.
+    match chooser.try_show() {
+        Ok(dialog::FileDialogAction::Success) => {}
+        Ok(_) => return None,
+        Err(error) => {
+            dialog::alert_default(&format!("Could not open the file chooser. {error}"));
+            return None;
+        }
+    }
     let path = chooser.filename();
     (!path.as_os_str().is_empty()).then_some(path)
 }
@@ -2667,6 +2743,11 @@ enum Background {
         source: usize,
         result: Result<Arc<wave::Wave>, String>,
     },
+}
+
+/// Validate target coordinates even if the UI has changed since the event was queued.
+fn valid_track_cell(index: usize, column: usize, count: usize) -> bool {
+    index < count && column < track_view::HEADERS.len()
 }
 
 fn apply(
@@ -3604,15 +3685,20 @@ fn apply(
             model.track = model.track.min(model.song.tracks.len() - 1);
             model.selected.clear();
         }
+        // A queued click may refer to a removed track or a stale column. Validate
+        // both before updating focus or indexing the track table.
+        Action::FocusCell(index, col)
+        | Action::MixerValue(index, col, _)
+        | Action::Cell(index, col)
+        | Action::Step(index, col, _)
+            if !valid_track_cell(index, col, model.song.tracks.len()) =>
+        {
+            return Ok(true);
+        }
+        Action::Step(_, col, _) if !(2..=6).contains(&col) => return Ok(true),
         Action::FocusCell(index, col) => {
             model.column = col;
             return apply(Action::Lane(index, false), ui, model, background);
-        }
-        // A queued click may refer to a track removed by an earlier action in the batch.
-        Action::MixerValue(index, ..) | Action::Cell(index, _) | Action::Step(index, ..)
-            if index >= model.song.tracks.len() =>
-        {
-            return Ok(true);
         }
         Action::Cell(index, 3) => {
             apply(Action::Lane(index, false), ui, model, background)?;
@@ -4977,7 +5063,11 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                     shortcut.last_tap = None;
                 }
                 let modifiers = app::event_state();
-                if event == Event::KeyDown
+                let editing_text = app::focus()
+                    .is_some_and(|w| shortcut.text_fields.contains(&(w.as_widget_ptr() as usize)));
+                // Preserve native Ctrl+arrow navigation inside editable fields.
+                if !editing_text
+                    && event == Event::KeyDown
                     && modifiers.contains(Shortcut::Ctrl)
                     && !modifiers.intersects(Shortcut::Alt | Shortcut::Meta | Shortcut::Shift)
                 {
@@ -4991,8 +5081,6 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                         return true;
                     }
                 }
-                let editing_text = app::focus()
-                    .is_some_and(|w| shortcut.text_fields.contains(&(w.as_widget_ptr() as usize)));
                 if (shortcut.docked_piano)(event, !editing_text) {
                     return true;
                 }

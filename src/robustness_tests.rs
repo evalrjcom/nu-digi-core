@@ -148,3 +148,15 @@ fn undo_snapshot_cost() {
     }
     eprintln!("BENCH 32 undo steps: {:?}", start.elapsed());
 }
+
+/// Delayed mouse events must not address a removed row or a non-existent column.
+#[test]
+fn stale_track_cells_are_ignored() {
+    let count = 3;
+    assert!(crate::valid_track_cell(2, 9, count));
+    assert!(!crate::valid_track_cell(2, 10, count));
+    assert!(!crate::valid_track_cell(3, 0, count));
+    assert!(!crate::valid_track_cell(2, 3, count - 1));
+    assert!(!crate::valid_track_cell(0, 0, 0));
+    assert!(!crate::valid_track_cell(usize::MAX, usize::MAX, count));
+}
