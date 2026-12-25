@@ -596,6 +596,8 @@ struct Ui {
     status: Frame,
     commit_pattern: Button,
     clock: Frame,
+    play: Button,
+    record: Button,
     chord: Frame,
     key_signature: Frame,
     transpose_amount: Frame,
@@ -998,14 +1000,15 @@ impl Ui {
             menu.add(path, shortcut, MenuFlag::Normal, move |_| tx.send(action));
         }
 
-        let mut play = button(16, 43, 45, "@>", tx, Action::Play);
+        let mut play = button(16, 43, 58, "Play", tx, Action::TogglePlayback);
         play.set_color(ACCENT);
         play.set_label_color(BG);
-        button(65, 43, 45, "@square", tx, Action::Stop).set_tooltip("Stop");
-        play.set_tooltip("Play");
-        let mut looping = fltk::button::ToggleButton::new(165, 43, 68, 29, "Loop");
+        button(79, 43, 48, "Stop", tx, Action::Stop)
+            .set_tooltip("Stop playback or keep the recording");
+        play.set_tooltip("Play or pause (Space)");
+        let mut looping = fltk::button::ToggleButton::new(187, 43, 51, 29, "Loop");
         looping.set_selection_color(theme::ACTIVE);
-        looping.set_tooltip("Loop playback from the start when it reaches the end");
+        looping.set_tooltip("Loop playback from the cue");
         let clock = flat_label(246, 43, 100, 29, "00:00.0", 17, ACCENT);
         let mut chord = flat_label(344, 43, 68, 29, "—", 13, TEXT);
         chord.set_frame(FrameType::DownBox);
@@ -1168,8 +1171,8 @@ impl Ui {
         rhythm.set_value(0);
         rhythm.set_tooltip("Metronome sound or drum pattern");
         rhythm.emit(tx, Action::MetronomeChanged);
-        let mut record = button(114, 43, 45, "@circle", tx, Action::Record);
-        record.set_label_color(Color::Red);
+        let mut record = button(132, 43, 50, "Rec", tx, Action::Record);
+        record.set_label_color(Color::from_rgb(255, 139, 146));
         record.set_tooltip("Start a new MIDI take. Press Stop to keep it.");
 
         let mut piano_dock = button(1035, 631, 129, "Virtual piano", tx, Action::VirtualKeyboard);
@@ -1179,7 +1182,7 @@ impl Ui {
         let mut commit_pattern = button(600, 683, 129, "Commit pattern", tx, Action::CommitPattern);
         commit_pattern.set_tooltip("Add the previewed chord or motif notes. Esc discards them.");
         commit_pattern.hide();
-        let status = flat_label(
+        let mut status = flat_label(
             16,
             682,
             570,
@@ -1188,6 +1191,15 @@ impl Ui {
             13,
             SUBTLE,
         );
+
+        status.set_align(Align::Inside | Align::Left | Align::Clip);
+        // Full error messages and export paths may be wider than the status strip.
+        status.handle(|frame, event| {
+            if event == Event::Enter {
+                frame.set_tooltip(&frame.label());
+            }
+            false
+        });
 
         let piano_tools = vec![
             roll_tool.as_base_widget(),
@@ -1414,6 +1426,8 @@ impl Ui {
             status,
             commit_pattern,
             clock,
+            play,
+            record,
             chord,
             key_signature,
             transpose_amount,
@@ -1645,6 +1659,26 @@ impl Ui {
     }
 
     fn update_music_display(&mut self, model: &Model) {
+        // Read the transport state here so keyboard actions and natural completion
+        // update the same controls as mouse clicks.
+        let playing = model.playback.as_ref().is_some_and(|playback| {
+            !playback.progress.paused.load(Ordering::Relaxed)
+                && !playback.progress.done.load(Ordering::Relaxed)
+        });
+        let play_label = if playing { "Pause" } else { "Play" };
+        if self.play.label() != play_label {
+            self.play.set_label(play_label);
+        }
+        let recording = model.recording.is_some();
+        let record_label = if recording { "REC ●" } else { "Rec" };
+        if self.record.label() != record_label {
+            self.record.set_label(record_label);
+            self.record.set_color(if recording {
+                Color::from_rgb(116, 40, 54)
+            } else {
+                PANEL
+            });
+        }
         let key = model
             .keys
             .get(
@@ -2489,7 +2523,15 @@ fn choose(kind: dialog::NativeFileChooserType, title: &str, filter: &str) -> Opt
                 | dialog::NativeFileChooserOptions::UseFilterExt,
         );
     }
-    chooser.show();
+    // FLTK can retain a filename even when the native dialog fails or is cancelled.
+    match chooser.try_show() {
+        Ok(dialog::FileDialogAction::Success) => {}
+        Ok(_) => return None,
+        Err(error) => {
+            dialog::alert_default(&format!("Could not open the file chooser. {error}"));
+            return None;
+        }
+    }
     let path = chooser.filename();
     (!path.as_os_str().is_empty()).then_some(path)
 }
@@ -3607,6 +3649,11 @@ fn apply(
         Action::FocusCell(index, col) => {
             model.column = col;
             return apply(Action::Lane(index, false), ui, model, background);
+        }
+        Action::MixerValue(_, col, _) | Action::Cell(_, col) | Action::Step(_, col, _)
+            if col >= track_view::HEADERS.len() =>
+        {
+            return Ok(true);
         }
         // A queued click may refer to a track removed by an earlier action in the batch.
         Action::MixerValue(index, ..) | Action::Cell(index, _) | Action::Step(index, ..)
