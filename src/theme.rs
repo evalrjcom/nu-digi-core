@@ -50,6 +50,8 @@ pub fn apply() {
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "Play / pause"),
+    ("Ctrl+Left / Right", "Seek backward / forward 5 seconds"),
+    ("Double-click Stop", "Return to the beginning"),
     ("Ctrl+R", "Record into the selected track"),
     ("Ctrl+N / O / S", "New, open, save project"),
     ("Ctrl+Z / Y", "Undo / redo"),
@@ -70,10 +72,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
 /// Non-modal reference of keyboard and mouse controls, built on first use.
 pub fn shortcuts_window() -> Window {
     let mut window = Window::default()
-        .with_size(470, 372)
+        .with_size(470, 414)
         .with_label("Keyboard & mouse shortcuts");
     window.set_color(BG);
-    let mut list = fltk::browser::Browser::new(12, 12, 446, 348, None);
+    let mut list = fltk::browser::Browser::new(12, 12, 446, 390, None);
     list.set_color(PANEL);
     list.set_text_size(14);
     list.set_column_char('\t');
